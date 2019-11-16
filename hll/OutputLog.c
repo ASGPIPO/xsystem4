@@ -18,7 +18,7 @@
 #include "hll.h"
 #include "../utfsjis.h"
 
-hll_warn_unimplemented(OutputLog, Create)
+hll_warn_unimplemented(OutputLog, Create, 0)
 
 hll_defun(Output, args) {
 	struct string *s = heap[args[1].i].s;
@@ -28,10 +28,10 @@ hll_defun(Output, args) {
 	hll_return(0);
 }
 
-hll_warn_unimplemented(OutputLog, Clear)
-hll_warn_unimplemented(OutputLog, Save)
-hll_warn_unimplemented(OutputLog, EnableAutoSave)
-hll_warn_unimplemented(OutputLog, DisableAutoSave)
+hll_warn_unimplemented(OutputLog, Clear, 0)
+hll_warn_unimplemented(OutputLog, Save, 0)
+hll_warn_unimplemented(OutputLog, EnableAutoSave, 0)
+hll_warn_unimplemented(OutputLog, DisableAutoSave, 0)
 
 hll_deflib(OutputLog) {
 	hll_export(Create),
