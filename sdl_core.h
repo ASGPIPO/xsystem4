@@ -31,6 +31,7 @@ void sdl_set_window_size(int x, int y, int w, int h);
 void sdl_fullscreen(bool on);
 
 void sdl_update_screen(void);
-void sdl_draw_cg(struct cg *cg);
+void sdl_draw_cg(struct cg *cg, Rectangle *dst);
+SDL_Surface *sdl_make_rectangle(int w, int h, SDL_Color *color);
 
 #endif /* SYSTEM4_SDL_CORE_H */
