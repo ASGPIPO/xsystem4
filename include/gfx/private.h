@@ -22,7 +22,7 @@
 
 #include <stdbool.h>
 #include <SDL.h>
-#include <GL/glew.h>
+#include "gfx/gl.h"
 
 struct sdl_private {
 	SDL_Window *window;
