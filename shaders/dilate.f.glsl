@@ -36,7 +36,7 @@ void main() {
 			float d = distance(vec2(x, y), vec2(0, 0));
 			if (d > threshold)
 				continue;
-			float a = texture(tex, tex_coord + vec2(x, y) / tex_size).a;
+			float a = texture(tex, tex_coord + vec2(x, y) / tex_size).r;
 			if (d > size)
 				a *= edge_weight;
 			a_out += a;
