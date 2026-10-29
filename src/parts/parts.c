@@ -15,6 +15,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 
 #include "system4.h"
 #include "system4/cg.h"
@@ -100,6 +101,8 @@ static void dirty_list_remove(struct parts *parts)
 
 static int parts_get_sprite_z(struct parts *parts)
 {
+	if (parts->is_back_scene)
+		return INT_MIN;
 	if (!parts_multi_controller)
 		return parts->global.z;
 	// The system overlay controller sorts above any in-stack controller.
@@ -108,6 +111,8 @@ static int parts_get_sprite_z(struct parts *parts)
 
 static int parts_get_sprite_z2(struct parts *parts)
 {
+	if (parts->is_back_scene)
+		return parts->back_scene_order;
 	if (!parts_multi_controller)
 		return 0;
 	return parts->global.z;
@@ -995,7 +1000,8 @@ static void parts_update_animation(int passed_time)
 {
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
-		parts_update_loop(parts, passed_time);
+		if (!parts->is_back_scene)
+			parts_update_loop(parts, passed_time);
 	}
 }
 

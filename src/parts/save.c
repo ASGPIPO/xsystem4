@@ -644,10 +644,14 @@ static void save_parts(struct iarray_writer *w, struct parts *parts)
 	iarray_write_at(w, motion_count_pos, motion_count);
 }
 
-static void load_parts(struct iarray_reader *r, int version)
+static void load_parts(struct iarray_reader *r, int version, int back_scene_order)
 {
+	bool back_scene = back_scene_order >= 0;
 	int no = iarray_read(r);
-	struct parts *parts = parts_get(no);
+	struct parts *parts = parts_get(back_scene ? PE_GetFreeNumber() : no);
+	parts->is_back_scene = back_scene;
+	parts->back_scene_original_no = no;
+	parts->back_scene_order = back_scene_order;
 	parts->state = iarray_read(r);
 	for (int i = 0; i < PARTS_NR_STATES; i++) {
 		load_parts_state(r, parts, &parts->states[i], version);
@@ -683,9 +687,29 @@ static void load_parts(struct iarray_reader *r, int version)
 	int motion_count = iarray_read(r);
 	for (int i = 0; i < motion_count; i++) {
 		struct parts_motion *motion = load_parts_motion(r);
-		parts_add_motion(parts, motion);
+		if (back_scene)
+			free(motion);
+		else
+			parts_add_motion(parts, motion);
 	}
 
+	if (back_scene) {
+		for (int i = 0; i < PARTS_NR_STATES; i++) {
+			struct parts_state *state = &parts->states[i];
+			if (state->type == PARTS_NUMERAL)
+				state->num.font_no = -1;
+			if (state->type == PARTS_ANIMATION
+					&& (unsigned)state->anim.current_frame < state->anim.nr_frames)
+				state->anim.common.texture = state->anim.frames[state->anim.current_frame];
+		}
+		parts->controller_no = -1;
+		parts->delegate_index = -1;
+		parts->want_save = false;
+		parts->want_save_back_scene = false;
+		parts->clickable = false;
+		parts->pass_cursor = true;
+		parts->draggable = false;
+	}
 	parts_list_resort(parts);
 	parts_component_dirty(parts);
 	parts_recalculate_hitbox(parts);
@@ -806,7 +830,48 @@ bool PE_SaveBackScene(struct page **buffer)
 	return parts_engine_save(buffer, true, true);
 }
 
-bool PE_Load(struct page **buffer)
+int parts_back_scene_number(int original_no)
+{
+	struct parts *parts;
+	PARTS_LIST_FOREACH(parts) {
+		if (parts->is_back_scene && parts->back_scene_original_no == original_no)
+			return parts->no;
+	}
+	return -1;
+}
+
+void PE_ClearBackScene(void)
+{
+	struct parts *parts = TAILQ_FIRST(&parts_list);
+	while (parts) {
+		struct parts *next = TAILQ_NEXT(parts, parts_list_entry);
+		if (parts->is_back_scene)
+			parts_release(parts->no);
+		parts = next;
+	}
+}
+
+static void remap_back_scene(void)
+{
+	struct parts *parts;
+	PARTS_LIST_FOREACH(parts) {
+		if (!parts->is_back_scene)
+			continue;
+		parts->pending_parent = parts_back_scene_number(parts->pending_parent);
+		parts->linked_to = parts_back_scene_number(parts->linked_to);
+		parts->linked_from = parts_back_scene_number(parts->linked_from);
+		if (parts->local.alpha_clipper_parts_no) {
+			int number = parts_back_scene_number(parts->local.alpha_clipper_parts_no);
+			parts->local.alpha_clipper_parts_no = number < 0 ? 0 : number;
+		}
+		if (parts->global.alpha_clipper_parts_no) {
+			int number = parts_back_scene_number(parts->global.alpha_clipper_parts_no);
+			parts->global.alpha_clipper_parts_no = number < 0 ? 0 : number;
+		}
+	}
+}
+
+static bool parts_engine_load(struct page **buffer, bool back_scene)
 {
 	if (!(*buffer)) {
 		WARNING("savedata array is empty");
@@ -824,26 +889,64 @@ bool PE_Load(struct page **buffer)
 		return false;
 	}
 
-	parts_release_all();
+	struct parts_numeral_font *foreground_fonts = parts_numeral_fonts;
+	int nr_foreground_fonts = parts_nr_numeral_fonts;
+	if (back_scene) {
+		PE_ClearBackScene();
+		parts_numeral_fonts = NULL;
+		parts_nr_numeral_fonts = 0;
+	} else {
+		parts_release_all();
+	}
 
 	if (version > 1)
 		load_numeral_fonts(&r);
 
 	if (version > 3 || (version == 3 && parts_multi_controller)) {
-		ctrl_stack.active = iarray_read(&r);
-		ctrl_stack.nr_controllers = iarray_read(&r);
+		int active = iarray_read(&r);
+		int nr_controllers = iarray_read(&r);
+		if (!back_scene) {
+			ctrl_stack.active = active;
+			ctrl_stack.nr_controllers = nr_controllers;
+		}
 	}
 
+	bool success = false;
 	int nr_parts = iarray_read(&r);
 	if (nr_parts < 0) {
 		WARNING("invalid parts count");
-		return false;
+		goto done;
 	}
 
 	for (int i = 0; i < nr_parts; i++) {
-		load_parts(&r, version);
+		load_parts(&r, version, back_scene ? i : -1);
 	}
+	if (back_scene) {
+		remap_back_scene();
+		PE_UpdateComponent(0);
+		parts_engine_dirty();
+	} else {
+		parts_engine_clean();
+	}
+	success = true;
+done:
+	if (back_scene) {
+		for (int i = 0; i < parts_nr_numeral_fonts; i++)
+			for (int ch = 0; ch < 12; ch++)
+				gfx_delete_texture(&parts_numeral_fonts[i].cg[ch]);
+		free(parts_numeral_fonts);
+		parts_numeral_fonts = foreground_fonts;
+		parts_nr_numeral_fonts = nr_foreground_fonts;
+	}
+	return success;
+}
 
-	parts_engine_clean();
-	return true;
+bool PE_Load(struct page **buffer)
+{
+	return parts_engine_load(buffer, false);
+}
+
+bool PE_LoadBackScene(struct page **buffer)
+{
+	return parts_engine_load(buffer, true);
 }
