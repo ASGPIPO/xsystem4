@@ -425,6 +425,9 @@ struct parts {
 	bool lock_input_state;
 	bool want_save;
 	bool want_save_back_scene;
+	bool is_back_scene;
+	int back_scene_original_no;
+	int back_scene_order;
 	bool draggable;
 	int on_cursor_sound;
 	int on_click_sound;
@@ -599,6 +602,7 @@ enum parts_message_type {
 	PARTS_MSG_DROP_LEAVE     = 13,
 	PARTS_MSG_KEY_TRIGGER    = 14,
 	PARTS_MSG_KEY_DOWN       = 15,
+	PARTS_MSG_KEY_PRESS      = 16,
 	PARTS_MSG_KEY_UP         = 17,
 	PARTS_MSG_FOCUS          = 18,
 	PARTS_MSG_LOST_FOCUS     = 19,

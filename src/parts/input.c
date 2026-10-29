@@ -72,7 +72,8 @@ void parts_input_reset_drag(struct parts *parts)
 static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clicking,
 		int passed_time, bool *hover_consumed, bool *click_consumed)
 {
-	if (!parts->global.show || (parts->states[0].type == PARTS_LAYOUT_BOX && !parts->clickable))
+	if (parts->is_back_scene || !parts->global.show
+			|| (parts->states[0].type == PARTS_LAYOUT_BOX && !parts->clickable))
 		return;
 	// Always use DEFAULT state hitbox regardless of the current display state.
 	bool is_hovered = parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)
@@ -141,6 +142,7 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 
 		// KEY_TRIGGER message fires on press transition
 		parts_msg_push(parts, PARTS_MSG_KEY_TRIGGER, "i", VK_LBUTTON);
+		parts_msg_push(parts, PARTS_MSG_KEY_PRESS, "i", VK_LBUTTON);
 	}
 
 	// KEY_DOWN message fires every frame while held (not first frame)
@@ -207,7 +209,7 @@ void PE_UpdateInputState(int passed_time)
 		if (cursor_moved && is_dragging) {
 			struct parts *new_drop = NULL;
 			PARTS_LIST_FOREACH_REVERSE(parts) {
-				if (parts == drag_parts || !parts->global.show
+				if (parts->is_back_scene || parts == drag_parts || !parts->global.show
 						|| (parts->states[0].type == PARTS_LAYOUT_BOX && !parts->clickable))
 					continue;
 				if (parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)) {

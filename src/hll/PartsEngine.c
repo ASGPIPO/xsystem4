@@ -438,7 +438,30 @@ static bool PE_skip_ReleasePartsMovie(int number, int state)
 
 static void PartsEngine_SetFontColorForBackScene(int parts_no, int r, int g, int b, int state)
 {
-	PE_SetPartsFontColor(parts_no, r, g, b, state);
+	int number = parts_back_scene_number(parts_no);
+	if (number >= 0)
+		PE_SetPartsFontColor(number, r, g, b, state);
+}
+
+static void PartsEngine_SetMulColorForBackScene(int parts_no, int r, int g, int b)
+{
+	int number = parts_back_scene_number(parts_no);
+	if (number >= 0)
+		PE_SetMultiplyColor(number, r, g, b);
+}
+
+static void PartsEngine_SetAlphaForBackScene(int parts_no, int alpha)
+{
+	int number = parts_back_scene_number(parts_no);
+	if (number >= 0)
+		PE_SetAlpha(number, alpha);
+}
+
+static void PartsEngine_SetShowForBackScene(int parts_no, bool show)
+{
+	int number = parts_back_scene_number(parts_no);
+	if (number >= 0)
+		PE_SetShow(number, show);
 }
 
 static void PartsEngine_PreLink(void);
@@ -479,11 +502,11 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(GetActivityEndKey, PE_GetActivityEndKey),
 	    HLL_EXPORT(SetWantSaveBackScene, PE_SetWantSaveBackScene),
 	    HLL_EXPORT(IsWantSaveBackScene, PE_IsWantSaveBackScene),
-	    HLL_EXPORT(ClearBackScene, PE_ReleaseAllParts),
+	    HLL_EXPORT(ClearBackScene, PE_ClearBackScene),
 	    HLL_EXPORT(SetFontColorForBackScene, PartsEngine_SetFontColorForBackScene),
-	    HLL_EXPORT(SetMulColorForBackScene, PE_SetMultiplyColor),
-	    HLL_EXPORT(SetAlphaForBackScene, PE_SetAlpha),
-	    HLL_EXPORT(SetShowForBackScene, PE_SetShow),
+	    HLL_EXPORT(SetMulColorForBackScene, PartsEngine_SetMulColorForBackScene),
+	    HLL_EXPORT(SetAlphaForBackScene, PartsEngine_SetAlphaForBackScene),
+	    HLL_EXPORT(SetShowForBackScene, PartsEngine_SetShowForBackScene),
 	    HLL_EXPORT(SetPartsCG, PE_SetPartsCG),
 	    HLL_EXPORT(GetPartsCGName, PE_GetPartsCGName),
 	    HLL_EXPORT(SetPartsCGSurfaceArea, PE_SetPartsCGSurfaceArea),
@@ -643,7 +666,7 @@ HLL_LIBRARY(PartsEngine,
 	    HLL_EXPORT(SaveBackScene, PE_SaveBackScene),
 	    HLL_EXPORT(SaveWithoutHideParts, PE_SaveWithoutHideParts),
 	    HLL_EXPORT(Load, PE_Load),
-	    HLL_EXPORT(LoadBackScene, PE_Load),
+	    HLL_EXPORT(LoadBackScene, PE_LoadBackScene),
 	    // Rance 9
 	    HLL_EXPORT(PartsFunc, PartsEngine_PartsFunc),
 	    HLL_EXPORT(AddPartsConstructionProcess, PartsEngine_AddPartsConstructionProcess),
