@@ -27,6 +27,7 @@
 #include "system4/cg.h"
 #include "system4/flat.h"
 #include "system4/string.h"
+#include "system4/utfsjis.h"
 
 #include "asset_manager.h"
 #include "gfx/gfx.h"
@@ -332,7 +333,19 @@ bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *f
 	}
 
 	f->name = string_dup(filename);
+	// Rance03 uses this archive directory for temporary battle cast effects.
+	// Interface FLATs keep their final frame and their child animations.
+	f->play_once = false;
+	if (config.ain_filename && !strcmp(config.ain_filename, "Rance03.ain") && dfile->name) {
+		char *name = sjis2utf(dfile->name, 0);
+		const char *directory = "战斗特效";
+		size_t length = strlen(directory);
+		f->play_once = !strncmp(name, directory, length)
+			&& (name[length] == '/' || name[length] == '\\');
+		free(name);
+	}
 	f->stopped = false;
+	f->finished = false;
 	f->elapsed = 0;
 	f->end_frame = flat_compute_max_frame(
 			f->flat->timelines, f->flat->nr_timelines) - 1;
@@ -420,7 +433,7 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 		return changed;
 	}
 
-	if (f->stopped)
+	if (f->stopped || f->finished)
 		return false;
 
 	f->elapsed += passed_time;
@@ -432,6 +445,14 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 
 	bool any_changed = false;
 	for (int i = 0; i < delta; i++) {
+		// A natural root timeline ends after its last displayed frame.
+		// Explicit STOP/JUMP scripts have already run on that frame.
+		if (f->play_once && f->root_state->current_frame == f->end_frame
+				&& !f->root_state->stopped && !f->root_state->suppress_advance
+				&& f->root_state->jump_target == -1) {
+			f->finished = true;
+			return true;
+		}
 		if (flat_advance_layer(f->flat, f->root_state,
 				f->flat->timelines, f->flat->nr_timelines))
 			any_changed = true;
@@ -928,6 +949,7 @@ bool PE_BackPartsFlatBeginFrame(int parts_no, int state)
 	struct parts_flat *f = parts_get_flat(parts, state);
 	if (!f->flat)
 		return false;
+	f->finished = false;
 	f->pending_seek_delta = 0;
 	flat_layer_state_free(f->root_state);
 	f->root_state = flat_layer_state_new(f->flat->nr_timelines);
@@ -951,6 +973,7 @@ bool PE_StepPartsFlatFinalFrame(int parts_no, int state)
 	f->root_state->current_frame = f->end_frame;
 	f->root_state->stopped = false;
 	f->root_state->suppress_advance = true;
+	f->finished = false;
 	f->pending_seek_delta = 0;
 	f->needs_advance = true;
 	f->elapsed = 0;
@@ -1049,6 +1072,7 @@ bool PE_GoFramePartsFlat(int parts_no, int frame_no, int state)
 	if (!f->flat || !f->root_state)
 		return false;
 
+	f->finished = false;
 	int current = f->root_state->current_frame;
 	if (frame_no < current) {
 		// Backward seek: directly set current_frame.
