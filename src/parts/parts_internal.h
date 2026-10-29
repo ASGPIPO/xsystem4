@@ -323,6 +323,8 @@ struct parts_flat {
 	struct string *name;
 	struct flat *flat;
 	bool stopped;
+	bool play_once;
+	bool finished;
 	bool needs_advance;
 	unsigned elapsed;
 	int end_frame;

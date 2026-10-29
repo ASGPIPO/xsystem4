@@ -463,7 +463,7 @@ static void render_flat_layer(struct parts *parts, struct parts_flat *f,
 
 static void parts_render_flat(struct parts *parts, struct parts_flat *f)
 {
-	if (!f->flat || !f->root_state)
+	if (!f->flat || !f->root_state || f->finished)
 		return;
 
 	struct flat_draw_ctx ctx;
