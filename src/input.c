@@ -16,6 +16,9 @@
 
 #include <stdbool.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #include <SDL.h>
 #include "system4.h"
 #include "queue.h"
@@ -355,6 +358,52 @@ void mouse_clear_wheel(void)
  * click at the original touch position.
  */
 
+static SDL_atomic_t touch_cancel_event;
+static SDL_SpinLock touch_cancel_event_lock;
+
+static Uint32 touch_cancel_event_type(void)
+{
+	Uint32 type = SDL_AtomicGet(&touch_cancel_event);
+	if (!type) {
+		SDL_AtomicLock(&touch_cancel_event_lock);
+		type = SDL_AtomicGet(&touch_cancel_event);
+		if (!type) {
+			type = SDL_RegisterEvents(1);
+			if (type != (Uint32)-1)
+				SDL_AtomicSet(&touch_cancel_event, type);
+		}
+		SDL_AtomicUnlock(&touch_cancel_event_lock);
+	}
+	return type;
+}
+
+bool input_touch_cancel(void)
+{
+	static SDL_atomic_t failure_reported;
+	SDL_Event event = {0};
+	event.type = touch_cancel_event_type();
+	int queued = event.type == (Uint32)-1 ? -1 : SDL_PushEvent(&event);
+	// Internal cancellation must survive application event filters.
+	if (queued == 0)
+		queued = SDL_PeepEvents(&event, 1, SDL_ADDEVENT, 0, 0);
+	if (queued != 1) {
+		if (!SDL_AtomicSet(&failure_reported, 1))
+			SDL_LogError(SDL_LOG_CATEGORY_INPUT, "Could not queue touch cancellation: %s", SDL_GetError());
+		return false;
+	}
+	SDL_AtomicSet(&failure_reported, 0);
+	return true;
+}
+
+#ifdef __ANDROID__
+JNIEXPORT jboolean JNICALL Java_org_libsdl_app_SDLSurface_onNativeTouchCancel(JNIEnv *env, jclass cls)
+{
+	(void)env;
+	(void)cls;
+	return input_touch_cancel() ? JNI_TRUE : JNI_FALSE;
+}
+#endif
+
 static SDL_Haptic *touch_haptic;
 
 static void touch_gesture_haptic(uint32_t ms)
@@ -458,6 +507,16 @@ static void apply_touch_gesture_output(void)
 	key_state[VK_RBUTTON] = o.rbutton || o.rbutton_pulse;
 	key_state[VK_CONTROL] = o.control;
 	touch_owns_buttons = touch_active;
+}
+
+static void handle_touch_cancel_event(const SDL_Event *event)
+{
+	if (event->type >= SDL_USEREVENT && event->type == (Uint32)SDL_AtomicGet(&touch_cancel_event)) {
+		touch_gesture_cancel();
+		touch_wheel_dir = 0;
+		touch_wheel_read = false;
+		touch_frame_output.wheel = 0;
+	}
 }
 
 #endif // TOUCH_GESTURE_BUILD
@@ -889,6 +948,11 @@ void handle_window_events(void)
 		case SDL_WINDOWEVENT:
 			handle_window_event(&e);
 			break;
+#ifdef TOUCH_GESTURE_BUILD
+		default:
+			handle_touch_cancel_event(&e);
+			break;
+#endif
 		}
 	}
 }
@@ -1069,6 +1133,9 @@ void handle_events(void)
 				editing_handler(e.edit.text, e.edit.start, e.edit.length);
 			break;
 		default:
+#ifdef TOUCH_GESTURE_BUILD
+			handle_touch_cancel_event(&e);
+#endif
 			break;
 		}
 	}

@@ -275,6 +275,17 @@ void touch_gesture_shutdown(void)
 	haptic_hook = NULL;
 }
 
+void touch_gesture_cancel(void)
+{
+	state = TG_IDLE;
+	nfingers = 0;
+	for (int i = 0; i < TG_MAX_TRACKED; i++)
+		fingers[i].active = false;
+	mlock = MLOCK_NONE;
+	multi_moved = false;
+	pending_wheel = 0;
+}
+
 void touch_gesture_discard_pulses(void)
 {
 	clear_button_pulses();

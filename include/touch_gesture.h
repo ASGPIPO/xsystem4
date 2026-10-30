@@ -79,6 +79,8 @@ struct tg_output {
 // Install the configuration and reset the state machine.
 void touch_gesture_init(const struct tg_config *cfg);
 void touch_gesture_shutdown(void);
+// Abort current contacts without adding clicks or discarding completed taps.
+void touch_gesture_cancel(void);
 // Discard queued button edges when the game explicitly clears input flags.
 void touch_gesture_discard_pulses(void);
 
