@@ -154,10 +154,7 @@ void parts_list_resort(struct parts *parts)
 
 struct parts *parts_try_get(int parts_no)
 {
-	struct ht_slot *slot = ht_put_int(parts_table, parts_no, NULL);
-	if (slot->value)
-		return slot->value;
-	return NULL;
+	return ht_get_int(parts_table, parts_no, NULL);
 }
 
 struct parts *parts_get(int parts_no)
@@ -1007,11 +1004,10 @@ static void parts_update_animation(int passed_time)
 
 void parts_release(int parts_no)
 {
-	struct ht_slot *slot = ht_put_int(parts_table, parts_no, NULL);
-	if (!slot->value)
+	struct parts *parts = ht_get_int(parts_table, parts_no, NULL);
+	if (!parts)
 		return;
 
-	struct parts *parts = slot->value;
 	parts_input_reset_drag(parts);
 	parts_clear_motion(parts);
 	parts_vscrollbar_free(parts);
@@ -1036,7 +1032,7 @@ void parts_release(int parts_no)
 	parts_list_remove(parts);
 	dirty_list_remove(parts);
 	free(parts);
-	slot->value = NULL;
+	ht_remove_int(parts_table, parts_no);
 	parts_engine_dirty();
 }
 
