@@ -484,7 +484,7 @@ struct parts_vscrollbar {
 void parts_vscrollbar_mouse(struct parts *parts, Point mouse, bool clicking,
 		bool was_clicking, bool hovered, bool click_available);
 void parts_vscrollbar_free(struct parts *parts);
-bool parts_vscrollbar_build_skin(Texture *dst, struct parts_cp_cut_cg *op);
+bool parts_build_cut_cg_over(Texture *dst, struct parts_cp_cut_cg *op);
 
 struct parts_hscrollbar {
 	struct string *cg_name;

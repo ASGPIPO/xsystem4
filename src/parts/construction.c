@@ -338,7 +338,10 @@ static bool build_create(struct parts *parts, struct parts_construction_process 
 		struct parts_cp_create *op)
 {
 	gfx_delete_texture(&cproc->common.texture);
-	gfx_init_texture_rgba(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,255});
+	// The canvas is a layer to paint on: unpainted areas must stay
+	// transparent so the parts/scene behind shows through (e.g. skin CGs
+	// smaller than the canvas, or semi-transparent skin texels).
+	gfx_init_texture_rgba(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,0});
 	if (!cproc->common.texture.handle)
 		return false;
 	parts_set_dims(parts, &cproc->common, op->w, op->h);
@@ -372,7 +375,8 @@ static bool build_fill(struct parts_construction_process *cproc, struct parts_cp
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b);
+	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, op->w, op->h,
+			op->r, op->g, op->b, 255);
 	return true;
 }
 
@@ -380,7 +384,8 @@ static bool build_fill_alpha_color(struct parts_construction_process *cproc, str
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_alpha_color(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b, op->a);
+	gfx_fill_alpha_color_over(&cproc->common.texture, op->x, op->y, op->w, op->h,
+			op->r, op->g, op->b, op->a);
 	return true;
 }
 
@@ -406,10 +411,10 @@ static bool build_draw_rect(struct parts_construction_process *cproc, struct par
 		return false;
 	int x2 = op->x + op->w - 1;
 	int y2 = op->y + op->h - 1;
-	gfx_draw_line(&cproc->common.texture, op->x, op->y, x2, op->y, op->r, op->g, op->b);
-	gfx_draw_line(&cproc->common.texture, op->x, op->y, op->x, y2, op->r, op->g, op->b);
-	gfx_draw_line(&cproc->common.texture, x2, op->y, x2, y2, op->r, op->g, op->b);
-	gfx_draw_line(&cproc->common.texture, op->x, y2, x2, y2, op->r, op->g, op->b);
+	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, op->w, 1, op->r, op->g, op->b, 255);
+	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, 1, op->h, op->r, op->g, op->b, 255);
+	gfx_fill_with_alpha(&cproc->common.texture, x2, op->y, 1, op->h, op->r, op->g, op->b, 255);
+	gfx_fill_with_alpha(&cproc->common.texture, op->x, y2, op->w, 1, op->r, op->g, op->b, 255);
 	return true;
 }
 
@@ -417,16 +422,55 @@ static bool build_draw_cut_cg(struct parts_construction_process *cproc, struct p
 {
 	if (!cproc->common.texture.handle)
 		return false;
+	return parts_build_cut_cg_over(&cproc->common.texture, op);
+}
 
+// Straight-alpha source-over for skin/background CGs layered on a parts
+// canvas: Ao = As + Ad*(1-As), Co = (Cs*As + Cd*Ad*(1-As))/Ao.  Unlike
+// gfx_copy_stretch_blend_amap this writes the resulting alpha so translucent
+// skins stay translucent over a transparent canvas instead of turning into
+// black plates.  The op stays in the construction list so rebuilding and XPE
+// loading reproduce the same pixels.
+bool parts_build_cut_cg_over(Texture *dst, struct parts_cp_cut_cg *op)
+{
+	if (!dst->handle) return false;
+	if (op->dw <= 0 || op->dh <= 0) return true;
 	struct cg *cg = asset_cg_load_by_name(op->cg_name->text, NULL);
-	assert(cg);
-
-	Texture src;
+	if (!cg) return false;
+	Texture src = {0}, background = {0};
 	gfx_init_texture_with_cg(&src, cg);
 	cg_free(cg);
+	gfx_init_texture_blank(&background, dst->w, dst->h);
+	gfx_copy_with_alpha_map(&background, 0, 0, dst, 0, 0, dst->w, dst->h);
 
-	gfx_copy_stretch_blend_amap(&cproc->common.texture, op->dx, op->dy, op->dw, op->dh,
-			&src, op->sx, op->sy, op->sw, op->sh);
+	static Shader shader;
+	if (!shader.program)
+		gfx_load_shader(&shader, "shaders/render.v.glsl", "shaders/parts_vscrollbar_over.f.glsl");
+	mat4 world = WORLD_TRANSFORM(op->dw, op->dh, op->dx, op->dy);
+	mat4 view = WV_TRANSFORM(dst->w, dst->h);
+	struct gfx_render_job job = {
+		.shader = &shader, .shape = GFX_RECTANGLE, .texture = src.handle,
+		.world_transform = world[0], .view_transform = view[0]
+	};
+	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
+	gfx_prepare_job(&job);
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, background.handle);
+	glUniform1i(glGetUniformLocation(shader.program, "background"), 1);
+	glUniform4f(glGetUniformLocation(shader.program, "source_rect"),
+			(float)op->sx/src.w, (float)op->sy/src.h,
+			(float)op->sw/src.w, (float)op->sh/src.h);
+	glActiveTexture(GL_TEXTURE0);
+	GLint blend[4];
+	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
+	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
+	glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend[2]);
+	glGetIntegerv(GL_BLEND_DST_ALPHA, &blend[3]);
+	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+	gfx_run_job(&job);
+	glBlendFuncSeparate(blend[0], blend[1], blend[2], blend[3]);
+	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+	gfx_delete_texture(&background);
 	gfx_delete_texture(&src);
 	return true;
 }
@@ -576,7 +620,7 @@ bool parts_build_construction_process(struct parts *parts,
 				return false;
 			break;
 		case PARTS_CP_SKIN_CUT_CG:
-			if (!parts_vscrollbar_build_skin(&cproc->common.texture, &op->cut_cg))
+			if (!parts_build_cut_cg_over(&cproc->common.texture, &op->cut_cg))
 				return false;
 			break;
 		case PARTS_CP_COPY_CUT_CG:
