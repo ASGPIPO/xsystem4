@@ -156,7 +156,8 @@ void PE_SetVScrollbarScrollRate(int number,float rate)
 {
 	struct parts_vscrollbar*b=get_bar(number);if(!b||!isfinite(rate))return;
 	rate=fminf(1.0f,fmaxf(0.0f,rate));
-	PE_SetVScrollbarScrollPos(number,(int)roundf(rate*max_pos(b)));
+	/* Use double so an INT_MAX range cannot round past the integer limit. */
+	PE_SetVScrollbarScrollPos(number,(int)round((double)rate*max_pos(b)));
 }
 void PE_SetVScrollbarMoveSizeByButton(int number,int size)
 {struct parts_vscrollbar*b=get_bar(number);if(b)b->move=max(0,size);}
@@ -207,7 +208,7 @@ void parts_vscrollbar_mouse(struct parts *p,Point mouse,bool clicking,
 	if(!was_clicking&&hovered&&click_available){
 		int thumb=b->up+thumb_offset(b);
 		if(y<b->up) vscrollbar_set_pos(p,b->pos-b->move,false);
-		else if(y>=b->height-b->down) vscrollbar_set_pos(p,b->pos+b->move,false);
+		else if(y>=b->height-b->down) vscrollbar_set_pos(p,b->pos+min(b->move,max_pos(b)-b->pos),false);
 		else {
 			b->dragging=true;
 			if(y>=thumb&&y<thumb+thumb_height(b)) b->drag_offset=y-thumb;
