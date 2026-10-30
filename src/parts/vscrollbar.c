@@ -156,8 +156,8 @@ void PE_SetVScrollbarScrollRate(int number,float rate)
 {
 	struct parts_vscrollbar*b=get_bar(number);if(!b||!isfinite(rate))return;
 	rate=fminf(1.0f,fmaxf(0.0f,rate));
-	/* Use double so an INT_MAX range cannot round past the integer limit. */
-	PE_SetVScrollbarScrollPos(number,(int)round((double)rate*max_pos(b)));
+	/* Preserve float rounding; clamp in double before converting to int. */
+	PE_SetVScrollbarScrollPos(number,(int)fmin(roundf(rate*max_pos(b)),max_pos(b)));
 }
 void PE_SetVScrollbarMoveSizeByButton(int number,int size)
 {struct parts_vscrollbar*b=get_bar(number);if(b)b->move=max(0,size);}

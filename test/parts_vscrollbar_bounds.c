@@ -116,6 +116,25 @@ static void down_red(void)
 	create(100, 10, 1, INT_MAX); click(true, 90, 1);
 	puts("PASS down pos=1 move=INT_MAX endpoint=90");
 }
+static void ordinary_rounding(float value, int total)
+{
+	create(total, 1, 0, 1);
+	PE_SetVScrollbarScrollRate(BAR, value);
+	int observed = PE_GetVScrollbarScrollPos(BAR);
+	printf("ROUNDING_CASE total=%d view=1 rate=%a observed=%d expected=4\n", total, (double)value, observed);
+	require(observed == 4, "legacy ordinary float multiply and roundf must keep position4");
+	messages(4, 1);
+}
+static void rounding_neighbors(void)
+{
+	ordinary_rounding(0.35f, 11);
+	rate(nextafterf(0.35f, 0.0f), 3); rate(0.35f, 4); rate(nextafterf(0.35f, 1.0f), 4);
+	ordinary_rounding(0.7f, 6);
+	rate(nextafterf(0.7f, 0.0f), 3); rate(0.7f, 4); rate(nextafterf(0.7f, 1.0f), 4);
+	create(2, 1, 0, 1);
+	rate(nextafterf(0.5f, 0.0f), 0); rate(0.5f, 1); rate(nextafterf(0.5f, 1.0f), 1);
+	puts("PASS legacy ordinary half-way rates and adjacent binary32 values");
+}
 static void suite(void)
 {
 	create(100, 10, 0, 1);
@@ -128,7 +147,8 @@ static void suite(void)
 	}
 	create(100, 1, 0, 1); rate(0.5f, 50);
 	puts("PASS ordinary rates clamped/nonfinite and half-up rounding");
-	endpoint_red(); rate(0.0f, 0); rate(0.5f, 1073741823);
+	rounding_neighbors();
+	endpoint_red(); rate(0.0f, 0); rate(0.5f, 1073741824);
 	create(INT_MAX, 0, 0, 1); rate(1.0f, INT_MAX); rate(0.5f, 1073741824);
 	puts("PASS maximum int ranges and midpoint positions");
 	const int empty[][2] = {{0,0}, {1,INT_MAX}, {INT_MAX,INT_MAX}, {-1,-1}, {INT_MIN,INT_MAX}};
@@ -174,6 +194,8 @@ int main(int argc, char **argv)
 	PE_enable_multi_controller(); require(PE_Init(), "real Parts initialization");
 	if (!strcmp(argv[1], "endpoint")) endpoint_red();
 	else if (!strcmp(argv[1], "down")) down_red();
+	else if (!strcmp(argv[1], "round35")) ordinary_rounding(0.35f, 11);
+	else if (!strcmp(argv[1], "round7")) ordinary_rounding(0.7f, 6);
 	else { require(!strcmp(argv[1], "suite"), "known mode"); suite(); }
 	PE_EndInput(); PE_ReleaseMessage(); PE_ReleaseAllParts();
 	require(skin_metrics > 0 && skin_loads > 0 && key_reads == pointer_reads,
