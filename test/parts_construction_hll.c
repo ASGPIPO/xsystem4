@@ -107,17 +107,33 @@ static void check_pixels(struct parts *p, int state, int destination_alpha)
 			unsigned char src[4] = {0};
 			if (inside)
 				source_pixel(src, x - 1, y - 2);
-			for (int c = 0; c < 3; c++) {
-				int expected = inside
-					? (src[c] * src[3] + background[c] * (255 - src[3]) + 127) / 255
-					: background[c];
-				assert(abs(actual[c] - expected) <= (inside ? 1 : 0));
+			if (inside) {
+				/* DrawCutCG is straight-alpha source-over: the drawn
+				 * region accumulates alpha instead of preserving the
+				 * destination alpha (which used to hide content on
+				 * transparent canvases). */
+				double sa = src[3] / 255.0;
+				double da = destination_alpha / 255.0;
+				double a_out = sa + da * (1.0 - sa);
+				assert(abs(actual[3] - (int)(a_out * 255.0 + 0.5)) <= 1);
+				if (a_out * 255.0 >= 1.0) {
+					for (int c = 0; c < 3; c++) {
+						double mixed = src[c] / 255.0 * sa
+							+ background[c] / 255.0 * da * (1.0 - sa);
+						int expected = (int)(mixed / a_out * 255.0 + 0.5);
+						assert(abs(actual[c] - expected) <= 1);
+					}
+				}
+			} else {
+				assert(actual[0] == background[0] &&
+				       actual[1] == background[1] &&
+				       actual[2] == background[2]);
+				assert(actual[3] == destination_alpha);
 			}
-			assert(actual[3] == destination_alpha);
 		}
 	}
 	free(pixels);
-	printf("PIXELS state=%d dst_alpha=%d src_alpha=0/128/255 crop=PASS\n",
+	printf("PIXELS state=%d dst_alpha=%d src_alpha=0/128/255 over-alpha crop=PASS\n",
 		state, destination_alpha);
 }
 

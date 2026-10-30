@@ -149,6 +149,7 @@ void gfx_blend_multiply(Texture *dst, int dx, int dy, Texture *src, int sx, int 
 void gfx_blend_screen_alpha(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h, int a);
 void gfx_fill(struct texture *dst, int x, int y, int w, int h, int r, int g, int b);
 void gfx_fill_alpha_color(struct texture *dst, int x, int y, int w, int h, int r, int g, int b, int a);
+void gfx_fill_alpha_color_over(struct texture *dst, int x, int y, int w, int h, int r, int g, int b, int a);
 void gfx_fill_amap(struct texture *dst, int x, int y, int w, int h, int a);
 void gfx_fill_amap_over_border(Texture *dst, int x, int y, int w, int h, int alpha, int border);
 void gfx_fill_amap_under_border(Texture *dst, int x, int y, int w, int h, int alpha, int border);

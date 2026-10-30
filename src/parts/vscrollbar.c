@@ -43,52 +43,6 @@ static struct string *skin_name(struct string *base, const char *suffix)
 	string_append_cstr(&name,suffix,strlen(suffix));
 	return name;
 }
-/* Unlike DrawCutCG, skin layering must retain straight RGBA for later
- * composition over the scene. Keep this operation in the construction list
- * so rebuilding and XPE loading reproduce the same pixels. */
-bool parts_vscrollbar_build_skin(Texture *dst, struct parts_cp_cut_cg *op)
-{
-	if (!dst->handle) return false;
-	if (op->dw <= 0 || op->dh <= 0) return true;
-	struct cg *cg = asset_cg_load_by_name(op->cg_name->text, NULL);
-	if (!cg) return false;
-	Texture src = {0}, background = {0};
-	gfx_init_texture_with_cg(&src, cg);
-	cg_free(cg);
-	gfx_init_texture_blank(&background, dst->w, dst->h);
-	gfx_copy_with_alpha_map(&background, 0, 0, dst, 0, 0, dst->w, dst->h);
-
-	static Shader shader;
-	if (!shader.program)
-		gfx_load_shader(&shader, "shaders/render.v.glsl", "shaders/parts_vscrollbar_over.f.glsl");
-	mat4 world = WORLD_TRANSFORM(op->dw, op->dh, op->dx, op->dy);
-	mat4 view = WV_TRANSFORM(dst->w, dst->h);
-	struct gfx_render_job job = {
-		.shader = &shader, .shape = GFX_RECTANGLE, .texture = src.handle,
-		.world_transform = world[0], .view_transform = view[0]
-	};
-	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
-	gfx_prepare_job(&job);
-	glActiveTexture(GL_TEXTURE1);
-	glBindTexture(GL_TEXTURE_2D, background.handle);
-	glUniform1i(glGetUniformLocation(shader.program, "background"), 1);
-	glUniform4f(glGetUniformLocation(shader.program, "source_rect"),
-			(float)op->sx/src.w, (float)op->sy/src.h,
-			(float)op->sw/src.w, (float)op->sh/src.h);
-	glActiveTexture(GL_TEXTURE0);
-	GLint blend[4];
-	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
-	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
-	glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend[2]);
-	glGetIntegerv(GL_BLEND_DST_ALPHA, &blend[3]);
-	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
-	gfx_run_job(&job);
-	glBlendFuncSeparate(blend[0], blend[1], blend[2], blend[3]);
-	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-	gfx_delete_texture(&background);
-	gfx_delete_texture(&src);
-	return true;
-}
 static bool draw_skin(int number, int state, struct string *base, const char *suffix,
 		int x,int y,int w,int h)
 {
