@@ -380,13 +380,19 @@ static bool build_fill(struct parts_construction_process *cproc, struct parts_cp
 	return true;
 }
 
+static bool build_texture_over(Texture *dst, Texture *src, Rectangle dst_rect,
+		Rectangle src_rect, bool premultiplied);
+
 static bool build_fill_alpha_color(struct parts_construction_process *cproc, struct parts_cp_fill *op)
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_alpha_color_over(&cproc->common.texture, op->x, op->y, op->w, op->h,
-			op->r, op->g, op->b, op->a);
-	return true;
+	Texture color = {0};
+	gfx_init_texture_rgba(&color, 1, 1, (SDL_Color){op->r, op->g, op->b, op->a});
+	bool ok = build_texture_over(&cproc->common.texture, &color,
+			(Rectangle){op->x, op->y, op->w, op->h}, (Rectangle){0, 0, 1, 1}, false);
+	gfx_delete_texture(&color);
+	return ok;
 }
 
 static bool build_fill_amap(struct parts_construction_process *cproc, struct parts_cp_fill *op)
@@ -431,25 +437,26 @@ static bool build_draw_cut_cg(struct parts_construction_process *cproc, struct p
 // skins stay translucent over a transparent canvas instead of turning into
 // black plates.  The op stays in the construction list so rebuilding and XPE
 // loading reproduce the same pixels.
-bool parts_build_cut_cg_over(Texture *dst, struct parts_cp_cut_cg *op)
+static bool build_texture_over(Texture *dst, Texture *src, Rectangle dst_rect,
+		Rectangle src_rect, bool premultiplied)
 {
-	if (!dst->handle) return false;
-	if (op->dw <= 0 || op->dh <= 0) return true;
-	struct cg *cg = asset_cg_load_by_name(op->cg_name->text, NULL);
-	if (!cg) return false;
-	Texture src = {0}, background = {0};
-	gfx_init_texture_with_cg(&src, cg);
-	cg_free(cg);
+	if (!dst->handle || !src->handle)
+		return false;
+	if (dst_rect.w <= 0 || dst_rect.h <= 0)
+		return true;
+	Texture background = {0};
 	gfx_init_texture_blank(&background, dst->w, dst->h);
+	if (!background.handle)
+		return false;
 	gfx_copy_with_alpha_map(&background, 0, 0, dst, 0, 0, dst->w, dst->h);
 
 	static Shader shader;
 	if (!shader.program)
 		gfx_load_shader(&shader, "shaders/render.v.glsl", "shaders/parts_vscrollbar_over.f.glsl");
-	mat4 world = WORLD_TRANSFORM(op->dw, op->dh, op->dx, op->dy);
+	mat4 world = WORLD_TRANSFORM(dst_rect.w, dst_rect.h, dst_rect.x, dst_rect.y);
 	mat4 view = WV_TRANSFORM(dst->w, dst->h);
 	struct gfx_render_job job = {
-		.shader = &shader, .shape = GFX_RECTANGLE, .texture = src.handle,
+		.shader = &shader, .shape = GFX_RECTANGLE, .texture = src->handle,
 		.world_transform = world[0], .view_transform = view[0]
 	};
 	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
@@ -458,21 +465,44 @@ bool parts_build_cut_cg_over(Texture *dst, struct parts_cp_cut_cg *op)
 	glBindTexture(GL_TEXTURE_2D, background.handle);
 	glUniform1i(glGetUniformLocation(shader.program, "background"), 1);
 	glUniform4f(glGetUniformLocation(shader.program, "source_rect"),
-			(float)op->sx/src.w, (float)op->sy/src.h,
-			(float)op->sw/src.w, (float)op->sh/src.h);
+			(float)src_rect.x/src->w, (float)src_rect.y/src->h,
+			(float)src_rect.w/src->w, (float)src_rect.h/src->h);
+	glUniform1i(glGetUniformLocation(shader.program, "premultiplied_source"), premultiplied);
 	glActiveTexture(GL_TEXTURE0);
-	GLint blend[4];
+	GLint equation[2], blend[4];
+	glGetIntegerv(GL_BLEND_EQUATION_RGB, &equation[0]);
+	glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &equation[1]);
 	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
 	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
 	glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend[2]);
 	glGetIntegerv(GL_BLEND_DST_ALPHA, &blend[3]);
+	glBlendEquation(GL_FUNC_ADD);
 	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
 	gfx_run_job(&job);
 	glBlendFuncSeparate(blend[0], blend[1], blend[2], blend[3]);
+	glBlendEquationSeparate(equation[0], equation[1]);
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
 	gfx_delete_texture(&background);
-	gfx_delete_texture(&src);
 	return true;
+}
+
+bool parts_build_cut_cg_over(Texture *dst, struct parts_cp_cut_cg *op)
+{
+	if (!dst->handle)
+		return false;
+	if (op->dw <= 0 || op->dh <= 0)
+		return true;
+	struct cg *cg = asset_cg_load_by_name(op->cg_name->text, NULL);
+	if (!cg)
+		return false;
+	Texture src = {0};
+	gfx_init_texture_with_cg(&src, cg);
+	cg_free(cg);
+	bool ok = build_texture_over(dst, &src,
+			(Rectangle){op->dx, op->dy, op->dw, op->dh},
+			(Rectangle){op->sx, op->sy, op->sw, op->sh}, false);
+	gfx_delete_texture(&src);
+	return ok;
 }
 
 static bool build_copy_cut_cg(struct parts_construction_process *cproc, struct parts_cp_cut_cg *op)
@@ -509,8 +539,19 @@ static bool build_draw_text(struct parts_construction_process *cproc, struct par
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	render_cproc_text(&cproc->common.texture, op, true);
-	return true;
+	Texture *dst = &cproc->common.texture;
+	Texture text = {0};
+	gfx_init_texture_rgba(&text, dst->w, dst->h, (SDL_Color){0, 0, 0, 0});
+	if (!text.handle)
+		return false;
+	// Glyph OVER produces premultiplied RGB on this transparent layer,
+	// including overlapping glyphs and outline/core passes.
+	render_cproc_text(&text, op, true);
+	bool ok = build_texture_over(dst, &text,
+			(Rectangle){0, 0, dst->w, dst->h},
+			(Rectangle){0, 0, text.w, text.h}, true);
+	gfx_delete_texture(&text);
+	return ok;
 }
 
 // Renders a text op, honouring '\n' line breaks and the line_space gap between
@@ -527,7 +568,10 @@ static int render_cproc_text(Texture *dst, struct parts_cp_text *op, bool blend)
 		char *nl = strchr(p, '\n'); // 0x0A never occurs inside SJIS multibyte chars
 		if (nl)
 			*nl = '\0';
-		gfx_render_text(dst, op->x, y, p, &op->style, blend);
+		if (blend)
+			gfx_render_text_over(dst, op->x, y, p, &op->style);
+		else
+			gfx_render_text(dst, op->x, y, p, &op->style, false);
 		if (!nl)
 			break;
 		p = nl + 1;

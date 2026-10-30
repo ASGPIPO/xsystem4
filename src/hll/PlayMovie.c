@@ -28,8 +28,8 @@ static int PlayMovie_Init(void)
 }
 
 #ifdef RANCE03_SKIP_MOVIES
-// Preview builds do not ship the MPEG assets.  Rance7 calls this HLL directly,
-// so report a completed movie instead of entering an unbounded IsPlay loop.
+// Preview builds explicitly skip movie playback, including external media.
+// Rance7 calls this HLL directly, so report a completed movie immediately.
 static int PlayMovie_Load(possibly_unused struct string *filename)
 {
 	if (mc)

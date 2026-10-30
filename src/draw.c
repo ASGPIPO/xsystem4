@@ -527,20 +527,6 @@ void gfx_fill_alpha_color(Texture *dst, int x, int y, int w, int h, int r, int g
 	restore_blend_mode();
 }
 
-void gfx_fill_alpha_color_over(Texture *dst, int x, int y, int w, int h, int r, int g, int b, int a)
-{
-	glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-	struct copy_data data = COPY_DATA(x, y, 0, 0, w, h);
-	data.r = r / 255.0;
-	data.g = g / 255.0;
-	data.b = b / 255.0;
-	data.a = a / 255.0;
-	run_copy_shader(&fill_shader.s, dst, NULL, &data);
-
-	restore_blend_mode();
-}
-
 void gfx_fill_amap(Texture *dst, int x, int y, int w, int h, int a)
 {
 	glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
@@ -1197,10 +1183,11 @@ void gfx_draw_quadrilateral(Texture *dst, Texture *src, struct gfx_vertex vertic
 }
 
 // XXX: Not an actual DrawGraph function; used for rendering text
-void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width, bool blend)
+static void draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width, bool blend, bool over)
 {
 	if (blend) {
-		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+			over ? GL_ONE : GL_ZERO, over ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
 	} else {
 		glBlendFunc(GL_ONE, GL_ZERO);
 		glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
@@ -1223,6 +1210,16 @@ void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color co
 	}
 
 	restore_blend_mode();
+}
+
+void gfx_draw_glyph(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width, bool blend)
+{
+	draw_glyph(dst, dx, dy, glyph, color, scale_x, bold_width, blend, false);
+}
+
+void gfx_draw_glyph_over(Texture *dst, float dx, int dy, Texture *glyph, SDL_Color color, float scale_x, float bold_width)
+{
+	draw_glyph(dst, dx, dy, glyph, color, scale_x, bold_width, true, true);
 }
 
 void gfx_draw_glyph_to_pmap(Texture *dst, float dx, int dy, Texture *glyph, Rectangle glyph_pos, SDL_Color color, float scale_x)

@@ -139,7 +139,7 @@ static int uncovered(void)
 
 /* Text over a translucent skin must raise the stored alpha above the skin's
  * own alpha; text over nothing must still be visible. */
-static int draw_text_common(int with_skin)
+static int draw_text_common(int with_skin, int outline)
 {
 	int no = fresh_parts();
 	assert(PE_AddCreateToPartsConstructionProcess(no, 32, 32, 1));
@@ -152,15 +152,25 @@ static int draw_text_common(int with_skin)
 	struct string *text = cstr_to_string("MI");
 	assert(PE_AddDrawTextToPartsConstructionProcess(no, 2, 4, text,
 				0, 20, 255, 255, 255, 0.0f,
-				0, 0, 0, 0.0f, 0, 0, 1));
+				255, 255, 255, outline ? 1.0f : 0.0f, -4, 0, 1));
 	assert(PE_BuildPartsConstructionProcess(no, 1));
 	Texture *t = build_texture(no);
 	int solid = count_alpha_above(t, with_skin ? 200 : 250);
 	int base = with_skin ? 128 : 0;
 	printf("text skin=%d solid-px=%d (want >=8) base-alpha=%d\n",
 	       with_skin, solid, base);
+	int dark_edges = 0;
+	if (!with_skin) {
+		for (int y = 0; y < t->h; y++)
+			for (int x = 0; x < t->w; x++) {
+				SDL_Color c = gfx_get_pixel(t, x, y);
+				if (c.a && (c.r < 253 || c.g < 253 || c.b < 253))
+					dark_edges++;
+			}
+	}
+	printf("text dark edges=%d (want 0)\n", dark_edges);
 	free_string(text);
-	return solid < 8;
+	return solid < 8 || dark_edges;
 }
 
 /* Fill must paint solid color including alpha on a transparent canvas. */
@@ -196,9 +206,9 @@ static int fill_alpha(void)
 	assert(PE_BuildPartsConstructionProcess(no, 1));
 	Texture *t = build_texture(no);
 	SDL_Color c = gfx_get_pixel(t, 4, 4);
-	printf("fill_alpha=%u/%u/%u/%u (want 30/60/226/192)\n",
+	printf("fill_alpha=%u/%u/%u/%u (want 20/40/237/192)\n",
 	       c.r, c.g, c.b, c.a);
-	int failures = check(c, 30, 60, 226, 192, 2);
+	int failures = check(c, 20, 40, 237, 192, 2);
 	free_string(skin);
 	return failures;
 }
@@ -294,9 +304,11 @@ int main(int argc, char **argv)
 	else if (!strcmp(argv[1], "uncovered"))
 		failures = uncovered();
 	else if (!strcmp(argv[1], "text_skin"))
-		failures = draw_text_common(1);
+		failures = draw_text_common(1, 0);
 	else if (!strcmp(argv[1], "text_bare"))
-		failures = draw_text_common(0);
+		failures = draw_text_common(0, 0);
+	else if (!strcmp(argv[1], "text_outline"))
+		failures = draw_text_common(0, 1);
 	else if (!strcmp(argv[1], "fill"))
 		failures = fill();
 	else if (!strcmp(argv[1], "fill_alpha"))

@@ -235,6 +235,10 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 			float x = pos_x - glyph->rect.x;
 			int y = pos_y - glyph->rect.y;
 			gfx_draw_glyph(dst, x, y, t, tm->color, config.text_x_scale, tm->edge_width, true);
+		} else if (tm->mode == RENDER_BLENDED_OVER) {
+			float x = pos_x - glyph->rect.x;
+			int y = pos_y - glyph->rect.y;
+			gfx_draw_glyph_over(dst, x, y, t, tm->color, config.text_x_scale, tm->edge_width);
 		} else if (tm->mode == RENDER_PMAP) {
 			gfx_draw_glyph_to_pmap(dst, pos_x, pos_y, t, glyph->rect, tm->color, config.text_x_scale);
 		} else if (tm->mode == RENDER_AMAP) {
@@ -265,7 +269,7 @@ enum font_weight gfx_int_to_font_weight(int weight)
 	return (weight % 1000) < 551 ? FONT_WEIGHT_BOLD : FONT_WEIGHT_HEAVY;
 }
 
-float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend)
+static float render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, enum text_render_mode mode)
 {
 	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
 	struct font_size *font_size = text_style_font_size(ts);
@@ -275,7 +279,6 @@ float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_styl
 		? edge_width + ceilf(ts->bold_width)
 		: 0.f;
 
-	enum text_render_mode mode = blend ? RENDER_BLENDED : RENDER_COPY;
 	if (edge_width > 0.01f) {
 		struct text_render_metrics metrics = {
 			.x = x,
@@ -291,7 +294,8 @@ float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_styl
 			.font_size = font_size,
 		};
 		_gfx_render_text(dst, msg, &metrics);
-		mode = RENDER_BLENDED;  // core text is blended on top of the edge
+		if (mode != RENDER_BLENDED_OVER)
+			mode = RENDER_BLENDED;  // core text is blended on top of the edge
 	}
 	struct text_render_metrics metrics = {
 		.x = x,
@@ -307,6 +311,16 @@ float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_styl
 		.font_size = font_size,
 	};
 	return _gfx_render_text(dst, msg, &metrics);
+}
+
+float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend)
+{
+	return render_textf(dst, x, y, msg, ts, blend ? RENDER_BLENDED : RENDER_COPY);
+}
+
+int gfx_render_text_over(Texture *dst, float x, int y, char *msg, struct text_style *ts)
+{
+	return lroundf(render_textf(dst, x, y, msg, ts, RENDER_BLENDED_OVER));
 }
 
 int gfx_render_text(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend)
