@@ -186,6 +186,7 @@ static int refill_stream(sts_mixer_sample_t *sample, void *data)
 {
 	struct channel *ch = data;
 	if (ch->stream_ended) {
+		ch->fade.fading = false;
 		ch->voice = -1;
 		return STS_STREAM_COMPLETE;
 	}
@@ -231,6 +232,10 @@ static int refill_stream(sts_mixer_sample_t *sample, void *data)
 		float gain = ch->volume / 100.0;
 		mixers[ch->mixer_no].mixer.voices[ch->voice].gain = gain;
 	}
+
+	// A completed stream will not advance the fade in another callback.
+	if (r == STS_STREAM_COMPLETE)
+		ch->fade.fading = false;
 
 	if (r == STS_STREAM_COMPLETE && frames_read > 0) {
 		// Drain the final partial buffer before reporting completion.
@@ -279,6 +284,7 @@ int channel_play(struct channel *ch)
 int channel_stop(struct channel *ch)
 {
 	SDL_LockAudioDevice(audio_device);
+	ch->fade.fading = false;
 	if (ch->paused) {
 		ch->paused = false;
 		cb_seek(ch, 0);
@@ -334,7 +340,7 @@ int channel_fade(struct channel *ch, int time, int volume, bool stop)
 		return channel_stop(ch);
 
 	SDL_LockAudioDevice(audio_device);
-	if (!time) {
+	if (!time || (stop && ch->voice < 0)) {
 		// XXX: Fade with time=0 is used to set volume. This needs to
 		//      take effect immediately, not via the audio callback
 		//      because the stream isn't necessarily playing yet.
@@ -345,6 +351,10 @@ int channel_fade(struct channel *ch, int time, int volume, bool stop)
 		//          SACT2.Music_Play(ch);
 		ch->fade.fading = false;
 		ch->volume = max(0, min(100, volume));
+		if (stop && ch->paused) {
+			ch->paused = false;
+			cb_seek(ch, 0);
+		}
 	} else {
 		ch->fade.fading = true;
 		ch->fade.stop = stop;
