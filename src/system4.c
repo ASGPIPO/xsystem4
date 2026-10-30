@@ -647,7 +647,9 @@ int main(int argc, char *argv[])
 	if (!config.save_dir)
 		config.save_dir = get_save_path(ini_save_folder);
 	free(ini_save_folder);
-	ainfile = gamedir_path(config.ain_filename);
+	ainfile = gamedir_path_icase(config.ain_filename);
+	if (!ainfile)
+		ERROR("AIN file not found: %s", display_sjis0(config.ain_filename));
 
 	if (!(ain = ain_open(ainfile, &err))) {
 		ERROR("%s", ain_strerror(err));

@@ -37,9 +37,11 @@ struct adv_log {
 	struct string **lines;
 	unsigned nr_voices;
 	int *voices;
+	struct string **voice_names;
 };
 
 static bool enabled = true;
+static bool voice_by_name = false;
 
 // A circular buffer of logs.
 #define LOG_BUFFER_SIZE 1000
@@ -63,10 +65,16 @@ static void free_log(struct adv_log *log)
 	}
 	free(log->lines);
 	free(log->voices);
+	if (log->voice_names) {
+		for (unsigned i = 0; i < log->nr_voices; i++)
+			free_string(log->voice_names[i]);
+		free(log->voice_names);
+	}
 	log->nr_lines = 0;
 	log->lines = NULL;
 	log->nr_voices = 0;
 	log->voices = NULL;
+	log->voice_names = NULL;
 }
 
 // Ensure there is at least one log allocated
@@ -230,7 +238,10 @@ bool ADVLogList_Save(struct page **iarray)
 		}
 		iarray_write(&b, log->nr_voices);
 		for (unsigned i = 0; i < log->nr_voices; i++) {
-			iarray_write(&b, log->voices[i]);
+			if (voice_by_name)
+				iarray_write_string(&b, log->voice_names[i]);
+			else
+				iarray_write(&b, log->voices[i]);
 		}
 	}
 	iarray_write(&b, 1);
@@ -245,7 +256,7 @@ bool ADVLogList_Save(struct page **iarray)
 	return true;
 }
 
-bool ADVLogList_Load(struct page **data)
+static bool load_log(struct page **data, bool old_numeric_voices)
 {
 	if (!(*data))
 		return false;
@@ -290,18 +301,39 @@ bool ADVLogList_Load(struct page **data)
 			goto error;
 		}
 
-		log->voices = xcalloc(nr_voices, sizeof(int));
-		for (int i = 0; i < nr_voices; i++) {
-			log->voices[i] = iarray_read(&r);
+		if (old_numeric_voices) {
+			// Old local builds saved unusable integer IDs for named voices.
+			for (int i = 0; i < nr_voices; i++)
+				iarray_read(&r);
+			nr_voices = 0;
+		} else if (voice_by_name) {
+			log->voice_names = xcalloc(nr_voices, sizeof(struct string*));
+			for (int i = 0; i < nr_voices; i++)
+				log->voice_names[i] = iarray_read_string(&r);
+		} else {
+			log->voices = xcalloc(nr_voices, sizeof(int));
+			for (int i = 0; i < nr_voices; i++)
+				log->voices[i] = iarray_read(&r);
 		}
 		log->nr_voices = nr_voices;
 	}
 
-	if (iarray_read(&r) != 1 || r.error)
+	if (iarray_read(&r) != 1 || r.error || (old_numeric_voices && !iarray_end(&r)))
 		goto error;
 	return true;
 error:
 	ADVLogList_Clear();
+	return false;
+}
+
+bool ADVLogList_Load(struct page **data)
+{
+	if (load_log(data, false))
+		return true;
+	if (voice_by_name && load_log(data, true)) {
+		WARNING("Discarding historical numeric voice IDs from named-voice log");
+		return true;
+	}
 	return false;
 }
 
@@ -491,6 +523,24 @@ static void AnteaterADVEngine_ADVLogList_AddText_value_with_window(struct string
 	ADVLogList_AddText(&text);
 }
 
+static void AnteaterADVEngine_ADVLogList_AddVoice_by_name(struct string *voice)
+{
+	if (!enabled) return;
+	struct adv_log *log = current_log();
+	log->voice_names = xrealloc_array(log->voice_names, log->nr_voices, log->nr_voices+1, sizeof(struct string*));
+	log->voice_names[log->nr_voices++] = string_ref(voice);
+}
+
+static void AnteaterADVEngine_ADVLogList_GetADVLogVoice_by_name(int log_no, int voice_no, struct string **voice)
+{
+	struct adv_log *log = log_entry(log_no);
+	if (voice_no < 0 || (unsigned)voice_no >= log->nr_voices)
+		VM_ERROR("Invalid voice number: %d", voice_no);
+	if (*voice)
+		free_string(*voice);
+	*voice = string_ref(log->voice_names[voice_no]);
+}
+
 HLL_LIBRARY(AnteaterADVEngine,
 	    HLL_EXPORT(_PreLink, AnteaterADVEngine_PreLink),
 	    HLL_EXPORT(_ModuleFini, AnteaterADVEngine_ModuleFini),
@@ -536,4 +586,17 @@ static void AnteaterADVEngine_PreLink(void)
 			static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_AddText", AnteaterADVEngine_ADVLogList_AddText_with_window);
 		}
 	}
+	fun = get_fun(libno, "ADVLogList_AddVoice");
+	if (fun && fun->nr_arguments == 1 && fun->arguments[0].type.data == AIN_STRING) {
+		static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_AddVoice",
+			AnteaterADVEngine_ADVLogList_AddVoice_by_name);
+		voice_by_name = true;
+	}
+
+	fun = get_fun(libno, "ADVLogList_GetADVLogVoice");
+	if (fun && fun->nr_arguments == 3 && fun->arguments[2].type.data == AIN_REF_STRING) {
+		static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_GetADVLogVoice",
+			AnteaterADVEngine_ADVLogList_GetADVLogVoice_by_name);
+	}
+
 }

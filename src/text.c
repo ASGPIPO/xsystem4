@@ -60,8 +60,11 @@ static struct font *load_font(enum font_face type)
 
 	struct font *font;
 	// user specified font
-	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type])))
-		return font;
+	if (config.font_paths[type]) {
+		if ((font = ft_font_load(config.font_paths[type])))
+			return font;
+		WARNING("Failed to load font '%s'; using the default font", config.font_paths[type]);
+	}
 	// This CP936 release needs the installed font's simplified Chinese glyphs.
 	enum font_face default_type = type == FONT_GOTHIC && sjis_get_encoding() == SJIS_ENCODING_CP936
 		? FONT_MINCHO : type;
