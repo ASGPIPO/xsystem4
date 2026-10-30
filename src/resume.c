@@ -396,9 +396,12 @@ static int save_rsave_image(const char *key, const char *path)
 	enum savefile_error error = rsave_write(save, fp, encrypt, compression_level);
 	if (error != SAVEFILE_SUCCESS)
 		WARNING("Failed to write save file: %s", savefile_strerror(error));
-	fclose(fp);
+	if (fclose(fp)) {
+		WARNING("Failed to close save file: %s", strerror(errno));
+		error = SAVEFILE_FILE_ERROR;
+	}
 	rsave_free(save);
-	return 1;
+	return error == SAVEFILE_SUCCESS;
 }
 
 static int save_json_image(const char *key, const char *path)
