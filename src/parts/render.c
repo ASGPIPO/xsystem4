@@ -131,7 +131,7 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 		struct parts_text_line *line = &t->lines[i];
 		for (int j = 0; j < line->nr_chars; j++) {
 			struct parts_text_char *ch = &line->chars[j];
-			mat4 mw_transform = WORLD_TRANSFORM(ch->t.w, ch->t.h, x, y);
+			mat4 mw_transform = WORLD_TRANSFORM(ch->t.w, ch->t.h, x + ch->off.x, y + ch->off.y);
 			Rectangle r = { 0, 0, ch->t.w, ch->t.h };
 			parts_render_texture(&ch->t, mw_transform, &r, blend_rate, add_color,
 					multiply_color, 0, parts->global.alpha_clipper_parts_no);

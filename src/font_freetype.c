@@ -181,13 +181,22 @@ static bool ft_font_get_glyph(struct font_size *size, struct glyph *glyph, uint3
 		return false;
 	}
 
-	glyph->advance = half_width ? size->size / 2 : size->size;
+	glyph->advance = half_width ? font->font->glyph->advance.x / 64.f : size->size;
 	return true;
 }
 
 static float ft_font_size_char(struct font_size *size, uint32_t code)
 {
-	return is_half_width(code) ? size->size / 2 : size->size;
+	if (!is_half_width(code))
+		return size->size;
+
+	struct font_ft *font = (struct font_ft*)size->font;
+	ft_font_set_size(font, size->size);
+	FT_Fixed advance;
+	if (FT_Get_Advance(font->font, FT_Get_Char_Index(font->font, code),
+			FT_LOAD_DEFAULT, &advance))
+		return size->size / 2;
+	return advance / 65536.f;
 }
 
 static float ft_font_size_char_kerning(struct font_size *size, uint32_t code,

@@ -180,7 +180,42 @@ float gfx_size_char(struct text_style *ts, const char *ch)
 	float w = gfx_size_char_unstyled(ts, ch);
 	if (gfx_text_advance_edges)
 		w += ts->edge_left + ts->edge_right + ceilf(ts->bold_width)*2;
-	return w * ts->scale_x;
+	w *= ts->scale_x;
+
+	// The cursor advance can be smaller than a proportional glyph's bitmap.
+	struct font_size *size = text_style_font_size(ts);
+	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
+	struct glyph *glyph = font_get_glyph(size, char_to_code(ch, size->font->charmap), weight);
+	if (glyph) {
+		float edge = ceilf(max(text_style_edge_width(ts), ts->bold_width));
+		float spacing = gfx_text_advance_edges
+			? text_style_edge_width(ts) + ceilf(ts->bold_width) : 0.f;
+		float right = roundf(spacing - glyph->rect.x)
+			+ (glyph->rect.x + glyph->rect.w + edge) * config.text_x_scale;
+		w = max(w, right);
+	}
+	return w;
+}
+
+Rectangle gfx_char_render_bounds(struct text_style *ts, const char *ch)
+{
+	int right = ceilf(gfx_size_char(ts, ch));
+	int bottom = ceilf(text_style_height(ts));
+	int left = 0, top = 0;
+	struct font_size *size = text_style_font_size(ts);
+	enum font_weight weight = gfx_int_to_font_weight(ts->weight);
+	struct glyph *glyph = font_get_glyph(size, char_to_code(ch, size->font->charmap), weight);
+	if (glyph) {
+		float spacing = gfx_text_advance_edges
+			? text_style_edge_width(ts) + ceilf(ts->bold_width) : 0.f;
+		int x = roundf(spacing - glyph->rect.x);
+		int y = size->y_offset - glyph->rect.y;
+		left = min(left, x);
+		top = min(top, y);
+		right = max(right, x + (int)ceilf(glyph->t[weight].w * config.text_x_scale));
+		bottom = max(bottom, y + glyph->t[weight].h);
+	}
+	return (Rectangle){left, top, right - left, bottom - top};
 }
 
 float gfx_size_text(struct text_style *ts, const char *text)
