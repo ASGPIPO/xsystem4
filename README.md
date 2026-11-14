@@ -4,6 +4,28 @@ xsystem4
 xsystem4 is an implementation of AliceSoft's System 4 game engine for unix-like
 operating systems.
 
+Fork status
+-----------
+
+This fork contains Rance03 preview changes based on
+[nunuhara/xsystem4](https://github.com/nunuhara/xsystem4). Preview 8.4.2 is the
+previous published checkpoint; preview 8.6 is the current source checkpoint.
+Its engine source is the reviewed tree at
+`384d6de20e933de48fee7f0411ff1d24f968de64`, which integrates upstream
+changes through `a85467d78eb5c7fb6e581d7fe5a6fdaec42b9ef7`; documentation and
+the submodule URL are the only publication changes. The libsys4 submodule is
+pinned to `7516c9616471a169a89391880378140f7484d0f3` in
+[ASGPIPO/libsys4](https://github.com/ASGPIPO/libsys4); the `preview-8.6`
+dependency branch is fork-only and is not part of upstream nunuhara/libsys4.
+
+No runtime test pass is claimed for preview 8.6; prior fork testing was
+limited to VM native tests and ordinary backlog/settings UI checks. Physical
+Android devices, audible hardware output and long sessions remain untested.
+Preview 8.6 adds proportional Chinese fallback font metrics and clipping
+fixes. Rance03 previews use `-DRANCE03_SKIP_MOVIES=ON`. Commercial game files
+and saves are not included; tests that use game fixtures need a separately
+supplied copy.
+
 Compatiblity
 ------------
 
