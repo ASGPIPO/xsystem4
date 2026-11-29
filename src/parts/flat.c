@@ -27,7 +27,6 @@
 #include "system4/cg.h"
 #include "system4/flat.h"
 #include "system4/string.h"
-#include "system4/utfsjis.h"
 
 #include "asset_manager.h"
 #include "gfx/gfx.h"
@@ -333,20 +332,9 @@ bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *f
 	}
 
 	f->name = string_dup(filename);
-	// Rance03 uses this archive directory for temporary battle cast effects.
-	// Interface FLATs keep their final frame and their child animations.
-	f->play_once = false;
-	if (config.ain_filename && !strcmp(config.ain_filename, "Rance03.ain") && dfile->name) {
-		char *name = sjis2utf(dfile->name, 0);
-		const char *directory = "战斗特效";
-		size_t length = strlen(directory);
-		f->play_once = !strncmp(name, directory, length)
-			&& (name[length] == '/' || name[length] == '\\');
-		free(name);
-	}
 	f->stopped = false;
-	f->finished = false;
 	f->elapsed = 0;
+	f->update_speed_rate = 1.0f;
 	f->end_frame = flat_compute_max_frame(
 			f->flat->timelines, f->flat->nr_timelines) - 1;
 	f->root_state = flat_layer_state_new(f->flat->nr_timelines);
@@ -433,26 +421,17 @@ bool parts_flat_update(struct parts_flat *f, int passed_time)
 		return changed;
 	}
 
-	if (f->stopped || f->finished)
+	if (f->stopped)
 		return false;
 
-	f->elapsed += passed_time;
-	float rate = f->fps_rate > 0.0f ? f->fps_rate : 1.0f;
-	int delta = (int)((int64_t)f->elapsed * (f->flat->hdr.fps * rate) / 1000);
+	f->elapsed += (int)(passed_time * f->update_speed_rate);
+	int delta = (int)((int64_t)f->elapsed * f->flat->hdr.fps / 1000);
 	if (!delta)
 		return false;
-	f->elapsed -= (unsigned)((int64_t)delta * 1000 / (f->flat->hdr.fps * rate));
+	f->elapsed -= (unsigned)((int64_t)delta * 1000 / f->flat->hdr.fps);
 
 	bool any_changed = false;
 	for (int i = 0; i < delta; i++) {
-		// A natural root timeline ends after its last displayed frame.
-		// Explicit STOP/JUMP scripts have already run on that frame.
-		if (f->play_once && f->root_state->current_frame == f->end_frame
-				&& !f->root_state->stopped && !f->root_state->suppress_advance
-				&& f->root_state->jump_target == -1) {
-			f->finished = true;
-			return true;
-		}
 		if (flat_advance_layer(f->flat, f->root_state,
 				f->flat->timelines, f->flat->nr_timelines))
 			any_changed = true;
@@ -774,7 +753,7 @@ void parts_flat_emitter_resolve_layer(
 // Compute the alignment origin offset (1-9 phone keypad layout).
 void parts_flat_align_offset(int align, int w, int h, vec2 out)
 {
-	if (align < 1 || align > 9) {
+	if (!parts_align_valid(align)) {
 		glm_vec2_zero(out);
 		return;
 	}
@@ -807,7 +786,7 @@ bool parts_flat_emitter_get_align_offset(struct parts_flat *f, int emitter_lib_i
 		return false;
 
 	int align = em->particle_align;
-	if (align < 1 || align > 9) align = 5;
+	if (!parts_align_valid(align)) align = PARTS_ALIGN_CENTER;
 	parts_flat_align_offset(align, tex->w, tex->h, out);
 	return true;
 }
@@ -949,7 +928,6 @@ bool PE_BackPartsFlatBeginFrame(int parts_no, int state)
 	struct parts_flat *f = parts_get_flat(parts, state);
 	if (!f->flat)
 		return false;
-	f->finished = false;
 	f->pending_seek_delta = 0;
 	flat_layer_state_free(f->root_state);
 	f->root_state = flat_layer_state_new(f->flat->nr_timelines);
@@ -973,7 +951,6 @@ bool PE_StepPartsFlatFinalFrame(int parts_no, int state)
 	f->root_state->current_frame = f->end_frame;
 	f->root_state->stopped = false;
 	f->root_state->suppress_advance = true;
-	f->finished = false;
 	f->pending_seek_delta = 0;
 	f->needs_advance = true;
 	f->elapsed = 0;
@@ -1002,38 +979,6 @@ bool PE_SetPartsFlatAndStop(int parts_no, struct string *filename, int state)
 	bool result = parts_flat_load(parts, f, filename);
 	f->stopped = true;
 	return result;
-}
-
-void PE_ChangeFlatCG(int parts_no, struct string *old_name, struct string *new_name, int state)
-{
-	if (state < 1 || state > PARTS_NR_STATES || !old_name || !new_name)
-		return;
-
-	struct parts *parts = parts_try_get(parts_no);
-	if (!parts || parts->states[state - 1].type != PARTS_FLAT)
-		return;
-	struct parts_flat *f = &parts->states[state - 1].flat;
-	if (!f->flat || !f->textures)
-		return;
-
-	int index = parts_flat_find_library(f->flat, old_name->text);
-	if (index < 0 || (size_t)index >= f->nr_libraries
-			|| f->flat->libraries[index].type != FLAT_LIB_CG) {
-		WARNING("flat: CG library '%s' not found", display_sjis0(old_name->text));
-		return;
-	}
-	struct cg *cg = asset_cg_load_by_name(new_name->text, NULL);
-	if (!cg) {
-		WARNING("flat: failed to load replacement CG '%s'", display_sjis0(new_name->text));
-		return;
-	}
-
-	Texture replacement = {0};
-	gfx_init_texture_with_cg(&replacement, cg);
-	cg_free(cg);
-	gfx_delete_texture(&f->textures[index]);
-	f->textures[index] = replacement;
-	parts_dirty(parts);
 }
 
 bool PE_StopPartsFlat(int parts_no, int state)
@@ -1072,7 +1017,6 @@ bool PE_GoFramePartsFlat(int parts_no, int frame_no, int state)
 	if (!f->flat || !f->root_state)
 		return false;
 
-	f->finished = false;
 	int current = f->root_state->current_frame;
 	if (frame_no < current) {
 		// Backward seek: directly set current_frame.
@@ -1100,43 +1044,11 @@ int PE_GetPartsFlatEndFrame(int parts_no, int state)
 	return f->flat ? f->end_frame : -1;
 }
 
-void PE_SetFlatFPSRate(int parts_no, float rate, int state)
+void PE_SetFlatUpdateSpeedRate(int parts_no, float rate, int state)
 {
 	if (!parts_state_valid(--state))
 		return;
 
-	struct parts *parts = parts_get(parts_no);
-	if (!parts)
-		return;
-	struct parts_flat *f = parts_get_flat(parts, state);
-	if (f)
-		f->fps_rate = rate;
-}
-
-float PE_GetFlatFPSRate(int parts_no, int state)
-{
-	if (!parts_state_valid(--state))
-		return 1.0f;
-
-	struct parts *parts = parts_get(parts_no);
-	if (!parts)
-		return 1.0f;
-	struct parts_flat *f = parts_get_flat(parts, state);
-	if (f && f->fps_rate > 0.0f)
-		return f->fps_rate;
-	return 1.0f;
-}
-
-int PE_GetFlatFPS(int parts_no, int state)
-{
-	if (!parts_state_valid(--state))
-		return 60;
-
-	struct parts *parts = parts_get(parts_no);
-	if (!parts)
-		return 60;
-	struct parts_flat *f = parts_get_flat(parts, state);
-	if (f && f->flat)
-		return f->flat->hdr.fps;
-	return 60;
+	struct parts_flat *f = parts_get_flat(parts_get(parts_no), state);
+	f->update_speed_rate = rate;
 }

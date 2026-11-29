@@ -18,7 +18,6 @@
 #include "system4.h"
 #include "system4/cg.h"
 #include "system4/string.h"
-#include "gfx/font.h"
 
 #include "xsystem4.h"
 #include "asset_manager.h"
@@ -47,7 +46,6 @@ void parts_cp_op_free(struct parts_cp_op *op)
 		break;
 	case PARTS_CP_DRAW_CUT_CG:
 	case PARTS_CP_COPY_CUT_CG:
-	case PARTS_CP_SKIN_CUT_CG:
 		free_string(op->cut_cg.cg_name);
 		break;
 	case PARTS_CP_DRAW_TEXT:
@@ -334,14 +332,99 @@ bool PE_AddCopyTextToPartsConstructionProcess(int parts_no, int x, int y, struct
 			PARTS_CP_COPY_TEXT);
 }
 
+void PE_add_construct_process(int parts_no, int state, const struct parts_cp_command *cmd)
+{
+	switch (cmd->type) {
+	case PARTS_CP_CMD_CREATE:
+		PE_AddCreateToPartsConstructionProcess(parts_no, cmd->dw, cmd->dh, state);
+		break;
+	case PARTS_CP_CMD_CREATE_PIXEL_ONLY:
+		PE_AddCreatePixelOnlyToPartsConstructionProcess(parts_no, cmd->dw, cmd->dh, state);
+		break;
+	case PARTS_CP_CMD_CREATE_CG:
+		PE_AddCreateCGToProcess(parts_no, cmd->cg_name, state);
+		break;
+	case PARTS_CP_CMD_FILL:
+		PE_AddFillToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, state);
+		break;
+	case PARTS_CP_CMD_FILL_ALPHA_COLOR:
+		PE_AddFillAlphaColorToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, cmd->a, state);
+		break;
+	case PARTS_CP_CMD_FILL_AMAP:
+		PE_AddFillAMapToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->a, state);
+		break;
+	case PARTS_CP_CMD_FILL_WITH_ALPHA:
+		PE_AddFillWithAlphaToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, cmd->a, state);
+		break;
+	case PARTS_CP_CMD_DRAW_TEXT:
+		PE_AddDrawTextToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->text, cmd->font_type, cmd->font_size,
+				cmd->font_r, cmd->font_g, cmd->font_b, cmd->bold_weight,
+				cmd->edge_r, cmd->edge_g, cmd->edge_b, cmd->edge_weight,
+				cmd->char_space, cmd->line_space, state);
+		break;
+	case PARTS_CP_CMD_COPY_TEXT:
+		PE_AddCopyTextToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->text, cmd->font_type, cmd->font_size,
+				cmd->font_r, cmd->font_g, cmd->font_b, cmd->bold_weight,
+				cmd->edge_r, cmd->edge_g, cmd->edge_b, cmd->edge_weight,
+				cmd->char_space, cmd->line_space, state);
+		break;
+	case PARTS_CP_CMD_FILL_GRADATION_HORIZON:
+		WARNING("AddConstructProcess: FillGradationHorizon unimplemented");
+		break;
+	case PARTS_CP_CMD_DRAW_RECT:
+		PE_AddDrawRectToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->r, cmd->g, cmd->b, state);
+		break;
+	case PARTS_CP_CMD_CUT_CG_BLEND:
+		PE_AddDrawCutCGToPartsConstructionProcess(parts_no, cmd->cg_name,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->sx, cmd->sy, cmd->dw, cmd->dh,
+				cmd->interp_type, state);
+		break;
+	case PARTS_CP_CMD_CUT_CG_COPY:
+		PE_AddCopyCutCGToPartsConstructionProcess(parts_no, cmd->cg_name,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->sx, cmd->sy, cmd->dw, cmd->dh,
+				cmd->interp_type, state);
+		break;
+	case PARTS_CP_CMD_CUT_CG_SCALE_BLEND:
+		PE_AddDrawCutCGToPartsConstructionProcess(parts_no, cmd->cg_name,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->sx, cmd->sy, cmd->sw, cmd->sh,
+				cmd->interp_type, state);
+		break;
+	case PARTS_CP_CMD_CUT_CG_SCALE_COPY:
+		PE_AddCopyCutCGToPartsConstructionProcess(parts_no, cmd->cg_name,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->sx, cmd->sy, cmd->sw, cmd->sh,
+				cmd->interp_type, state);
+		break;
+	case PARTS_CP_CMD_GRAY_FILTER:
+		PE_AddGrayFilterToPartsConstructionProcess(parts_no,
+				cmd->dx, cmd->dy, cmd->dw, cmd->dh, cmd->full_size, state);
+		break;
+	case PARTS_CP_CMD_ADD_FILTER:
+		WARNING("AddConstructProcess: AddFilter unimplemented");
+		break;
+	case PARTS_CP_CMD_MUL_FILTER:
+		WARNING("AddConstructProcess: MulFilter unimplemented");
+		break;
+	case PARTS_CP_CMD_DRAW_LINE:
+		WARNING("AddConstructProcess: DrawLine unimplemented");
+		break;
+	default:
+		WARNING("AddConstructProcess: unknown command %d", cmd->type);
+		break;
+	}
+}
+
 static bool build_create(struct parts *parts, struct parts_construction_process *cproc,
 		struct parts_cp_create *op)
 {
 	gfx_delete_texture(&cproc->common.texture);
-	// The canvas is a layer to paint on: unpainted areas must stay
-	// transparent so the parts/scene behind shows through (e.g. skin CGs
-	// smaller than the canvas, or semi-transparent skin texels).
-	gfx_init_texture_rgba(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,0});
+	gfx_init_texture_rgba(&cproc->common.texture, op->w, op->h, (SDL_Color){0,0,0,255});
 	if (!cproc->common.texture.handle)
 		return false;
 	parts_set_dims(parts, &cproc->common, op->w, op->h);
@@ -375,8 +458,7 @@ static bool build_fill(struct parts_construction_process *cproc, struct parts_cp
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, op->w, op->h,
-			op->r, op->g, op->b, 255);
+	gfx_fill(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b);
 	return true;
 }
 
@@ -384,8 +466,7 @@ static bool build_fill_alpha_color(struct parts_construction_process *cproc, str
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	gfx_fill_alpha_color_over(&cproc->common.texture, op->x, op->y, op->w, op->h,
-			op->r, op->g, op->b, op->a);
+	gfx_fill_alpha_color(&cproc->common.texture, op->x, op->y, op->w, op->h, op->r, op->g, op->b, op->a);
 	return true;
 }
 
@@ -411,10 +492,10 @@ static bool build_draw_rect(struct parts_construction_process *cproc, struct par
 		return false;
 	int x2 = op->x + op->w - 1;
 	int y2 = op->y + op->h - 1;
-	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, op->w, 1, op->r, op->g, op->b, 255);
-	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, 1, op->h, op->r, op->g, op->b, 255);
-	gfx_fill_with_alpha(&cproc->common.texture, x2, op->y, 1, op->h, op->r, op->g, op->b, 255);
-	gfx_fill_with_alpha(&cproc->common.texture, op->x, y2, op->w, 1, op->r, op->g, op->b, 255);
+	gfx_draw_line(&cproc->common.texture, op->x, op->y, x2, op->y, op->r, op->g, op->b);
+	gfx_draw_line(&cproc->common.texture, op->x, op->y, op->x, y2, op->r, op->g, op->b);
+	gfx_draw_line(&cproc->common.texture, x2, op->y, x2, y2, op->r, op->g, op->b);
+	gfx_draw_line(&cproc->common.texture, op->x, y2, x2, y2, op->r, op->g, op->b);
 	return true;
 }
 
@@ -422,55 +503,16 @@ static bool build_draw_cut_cg(struct parts_construction_process *cproc, struct p
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	return parts_build_cut_cg_over(&cproc->common.texture, op);
-}
 
-// Straight-alpha source-over for skin/background CGs layered on a parts
-// canvas: Ao = As + Ad*(1-As), Co = (Cs*As + Cd*Ad*(1-As))/Ao.  Unlike
-// gfx_copy_stretch_blend_amap this writes the resulting alpha so translucent
-// skins stay translucent over a transparent canvas instead of turning into
-// black plates.  The op stays in the construction list so rebuilding and XPE
-// loading reproduce the same pixels.
-bool parts_build_cut_cg_over(Texture *dst, struct parts_cp_cut_cg *op)
-{
-	if (!dst->handle) return false;
-	if (op->dw <= 0 || op->dh <= 0) return true;
 	struct cg *cg = asset_cg_load_by_name(op->cg_name->text, NULL);
-	if (!cg) return false;
-	Texture src = {0}, background = {0};
+	assert(cg);
+
+	Texture src;
 	gfx_init_texture_with_cg(&src, cg);
 	cg_free(cg);
-	gfx_init_texture_blank(&background, dst->w, dst->h);
-	gfx_copy_with_alpha_map(&background, 0, 0, dst, 0, 0, dst->w, dst->h);
 
-	static Shader shader;
-	if (!shader.program)
-		gfx_load_shader(&shader, "shaders/render.v.glsl", "shaders/parts_vscrollbar_over.f.glsl");
-	mat4 world = WORLD_TRANSFORM(op->dw, op->dh, op->dx, op->dy);
-	mat4 view = WV_TRANSFORM(dst->w, dst->h);
-	struct gfx_render_job job = {
-		.shader = &shader, .shape = GFX_RECTANGLE, .texture = src.handle,
-		.world_transform = world[0], .view_transform = view[0]
-	};
-	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, 0, 0, dst->w, dst->h);
-	gfx_prepare_job(&job);
-	glActiveTexture(GL_TEXTURE1);
-	glBindTexture(GL_TEXTURE_2D, background.handle);
-	glUniform1i(glGetUniformLocation(shader.program, "background"), 1);
-	glUniform4f(glGetUniformLocation(shader.program, "source_rect"),
-			(float)op->sx/src.w, (float)op->sy/src.h,
-			(float)op->sw/src.w, (float)op->sh/src.h);
-	glActiveTexture(GL_TEXTURE0);
-	GLint blend[4];
-	glGetIntegerv(GL_BLEND_SRC_RGB, &blend[0]);
-	glGetIntegerv(GL_BLEND_DST_RGB, &blend[1]);
-	glGetIntegerv(GL_BLEND_SRC_ALPHA, &blend[2]);
-	glGetIntegerv(GL_BLEND_DST_ALPHA, &blend[3]);
-	glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
-	gfx_run_job(&job);
-	glBlendFuncSeparate(blend[0], blend[1], blend[2], blend[3]);
-	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-	gfx_delete_texture(&background);
+	gfx_copy_stretch_blend_amap(&cproc->common.texture, op->dx, op->dy, op->dw, op->dh,
+			&src, op->sx, op->sy, op->sw, op->sh);
 	gfx_delete_texture(&src);
 	return true;
 }
@@ -493,72 +535,23 @@ static bool build_copy_cut_cg(struct parts_construction_process *cproc, struct p
 	return true;
 }
 
-static int cproc_text_line_advance(struct parts_cp_text *op)
-{
-	// Match CASCharSpriteProperty's cell height, including odd sizes and
-	// overlapping bold/outline strokes. Single-line rendering is unchanged.
-	int size = ((int)op->style.size + 1) & ~1;
-	int stroke = (int)ceilf(fmaxf(op->style.bold_width,
-			fmaxf(op->style.edge_up, op->style.edge_down)));
-	return size + 2 * stroke + op->line_space;
-}
-
-static int render_cproc_text(Texture *dst, struct parts_cp_text *op, bool blend);
-
 static bool build_draw_text(struct parts_construction_process *cproc, struct parts_cp_text *op)
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	render_cproc_text(&cproc->common.texture, op, true);
+	gfx_render_text(&cproc->common.texture, op->x, op->y, op->text->text, &op->style, true);
 	return true;
-}
-
-// Renders a text op, honouring '\n' line breaks and the line_space gap between
-// lines. Multi-line strings (e.g. Rance03's backlog CreateLog) must be laid
-// out per line, matching PARTS_TextParts_CalcSize's per-line height metric;
-// otherwise the whole string is flattened into a single line.
-static int render_cproc_text(Texture *dst, struct parts_cp_text *op, bool blend)
-{
-	int line_h = (int)ceilf(text_style_height(&op->style));
-	int y = op->y;
-	struct string *dup = string_dup(op->text);
-	char *p = dup->text;
-	while (p) {
-		char *nl = strchr(p, '\n'); // 0x0A never occurs inside SJIS multibyte chars
-		if (nl)
-			*nl = '\0';
-		gfx_render_text(dst, op->x, y, p, &op->style, blend);
-		if (!nl)
-			break;
-		p = nl + 1;
-		y += cproc_text_line_advance(op);
-	}
-	free_string(dup);
-	return y + line_h - op->y;
 }
 
 static bool build_copy_text(struct parts_construction_process *cproc, struct parts_cp_text *op)
 {
 	if (!cproc->common.texture.handle)
 		return false;
-	int line_h = (int)ceilf(text_style_height(&op->style));
-	int y = op->y;
-	struct string *dup = string_dup(op->text);
-	char *p = dup->text;
-	while (p) {
-		char *nl = strchr(p, '\n');
-		if (nl)
-			*nl = '\0';
-		int w = (int)ceilf(gfx_size_text(&op->style, p));
-		gfx_fill_with_alpha(&cproc->common.texture, op->x, y, w, line_h,
-				op->style.edge_color.r, op->style.edge_color.g, op->style.edge_color.b, 0);
-		gfx_render_text(&cproc->common.texture, op->x, y, p, &op->style, false);
-		if (!nl)
-			break;
-		p = nl + 1;
-		y += cproc_text_line_advance(op);
-	}
-	free_string(dup);
+	int w = ceilf(gfx_size_text (&op->style, op->text->text));
+	int h = ceilf(op->style.size + op->style.edge_up + op->style.edge_down);
+	gfx_fill_with_alpha(&cproc->common.texture, op->x, op->y, w, h,
+			op->style.edge_color.r, op->style.edge_color.g, op->style.edge_color.b, 0);
+	gfx_render_text(&cproc->common.texture, op->x, op->y, op->text->text, &op->style, false);
 	return true;
 }
 
@@ -617,10 +610,6 @@ bool parts_build_construction_process(struct parts *parts,
 			break;
 		case PARTS_CP_DRAW_CUT_CG:
 			if (!build_draw_cut_cg(cproc, &op->cut_cg))
-				return false;
-			break;
-		case PARTS_CP_SKIN_CUT_CG:
-			if (!parts_build_cut_cg_over(&cproc->common.texture, &op->cut_cg))
 				return false;
 			break;
 		case PARTS_CP_COPY_CUT_CG:

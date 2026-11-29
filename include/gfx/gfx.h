@@ -92,9 +92,6 @@ void gfx_set_clear_color(int r, int g, int b, int a);
 void gfx_set_view_offset(int x, int y);
 void gfx_clear(void);
 void gfx_swap(void);
-// Android power governor: present a frame deferred by gfx_swap() in
-// power-save mode as soon as its frame slot is due.  No-op elsewhere.
-void gfx_flush_pending_present(void);
 void gfx_set_view(struct texture *t);
 void gfx_reset_view(void);
 void gfx_prepare_job(struct gfx_render_job *job);
@@ -149,7 +146,6 @@ void gfx_blend_multiply(Texture *dst, int dx, int dy, Texture *src, int sx, int 
 void gfx_blend_screen_alpha(Texture *dst, int dx, int dy, Texture *src, int sx, int sy, int w, int h, int a);
 void gfx_fill(struct texture *dst, int x, int y, int w, int h, int r, int g, int b);
 void gfx_fill_alpha_color(struct texture *dst, int x, int y, int w, int h, int r, int g, int b, int a);
-void gfx_fill_alpha_color_over(struct texture *dst, int x, int y, int w, int h, int r, int g, int b, int a);
 void gfx_fill_amap(struct texture *dst, int x, int y, int w, int h, int a);
 void gfx_fill_amap_over_border(Texture *dst, int x, int y, int w, int h, int alpha, int border);
 void gfx_fill_amap_under_border(Texture *dst, int x, int y, int w, int h, int alpha, int border);

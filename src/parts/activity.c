@@ -1,454 +1,1014 @@
-/* Parts activity templates are standard EX trees, separate from PE_Save XPE. */
-#include <math.h>
+/* Copyright (C) 2026 kichikuou <KichikuouChrome@gmail.com>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, see <http://gnu.org/licenses/>.
+ */
+
 #include <string.h>
+
 #include "system4.h"
 #include "system4/archive.h"
-#include "system4/cg.h"
-#include "system4/ex.h"
+#include "system4/buffer.h"
+#include "system4/hashtable.h"
+#include "system4/little_endian.h"
 #include "system4/string.h"
+#include "system4/zlib.h"
+
 #include "asset_manager.h"
 #include "parts.h"
 #include "parts_internal.h"
 #include "vm/page.h"
-#include "xsystem4.h"
+
+enum pact_component_type {
+	PACT_COMPONENT_BUTTON = 0,
+	PACT_COMPONENT_CHECKBOX = 1,
+	PACT_COMPONENT_VSCROLLBAR = 2,
+	PACT_COMPONENT_HSCROLLBAR = 3,
+	PACT_COMPONENT_MULTILINE_TEXT = 7,
+	PACT_COMPONENT_LAYOUTBOX = 8,
+	PACT_COMPONENT_RADIOBOX = 9,
+	PACT_COMPONENT_SPRITE = 10,
+};
+
+enum pact_sprite_type {
+	PACT_SPRITE_CG = 11,
+	PACT_SPRITE_TEXT = 13,
+	PACT_SPRITE_RECT = 17,
+	PACT_SPRITE_CONSTRUCTION = 18,
+	PACT_SPRITE_FLAT = 20,
+};
+
+enum pact_link {
+	PACT_LINK_ALPHA_CLIPPER,
+	PACT_LINK_ON_CURSOR_SHOW,
+	PACT_LINK_SCROLL_POS_X,
+	PACT_LINK_SCROLL_POS_Y,
+	PACT_LINK_SCROLL_ALPHA,
+	PACT_LINK_CHECKBOX_SHOW,
+	PACT_NR_LINKS
+};
+
+#define PACT_NR_MOTIONS 11
+
+struct activity_names {
+	int count;
+	const char **values;
+};
 
 struct activity_part {
-	struct string *name;
-	int number;
-	bool has_intent;
-	struct ex_list *destinations; /* Borrowed from the owning activity EX. */
-	int intent_type;
+	const char *name;
+	int number;  // assigned at load time, not read from the .pact file
+	struct activity_names children;
+	const char *links[PACT_NR_LINKS];
+	struct activity_names radio_members;
 };
-struct parts_activity {
-	struct parts_activity *next;
-	struct string *name;
-	struct ex *data;
+
+struct activity_intent {
+	const char *name;
+	struct activity_names destinations;
+	int type;
+};
+
+struct activity_function_pair {
+	const char *map_id;
+	const char *function;
+};
+
+struct activity_function_state {
+	int state;
+	int nr_pairs;
+	struct activity_function_pair *pairs;
+};
+
+struct activity_functions {
+	const char *name;
+	int nr_states;
+	struct activity_function_state *states;
+};
+
+struct activity {
+	uint8_t *image;  // owns the strings that the other fields point to
 	int nr_parts;
 	struct activity_part *parts;
-	int nr_endkeys;
-	int *endkeys;
+	int nr_intents;
+	struct activity_intent *intents;
+	int nr_functions;
+	struct activity_functions *functions;
+	int nr_end_keys;
+	int *end_keys;
 };
-static struct parts_activity *activities;
 
-static struct parts_activity *find_activity(struct string *name)
+static struct activity_names pact_names(struct buffer *r)
 {
-	if (!name) return NULL;
-	for (struct parts_activity *a = activities; a; a = a->next)
-		if (!strcmp(a->name->text, name->text)) return a;
-	return NULL;
+	struct activity_names names = { .count = buffer_read_int32(r) };
+	names.values = xcalloc(names.count, sizeof(*names.values));
+	for (int i = 0; i < names.count; i++)
+		names.values[i] = buffer_skip_string(r);
+	return names;
 }
-static struct activity_part *find_part(struct parts_activity *a, struct string *name)
+
+static void pact_skip_names(struct buffer *r)
 {
-	if (!a || !name) return NULL;
-	for (int i = 0; i < a->nr_parts; i++)
-		if (!strcmp(a->parts[i].name->text, name->text)) return &a->parts[i];
-	return NULL;
+	int count = buffer_read_int32(r);
+	for (int i = 0; i < count; i++)
+		buffer_skip_string(r);
 }
-static struct activity_part *find_part_number(struct parts_activity *a, int number)
+
+static void pact_skip_int_list(struct buffer *r)
 {
-	if (!a) return NULL;
-	for (int i = 0; i < a->nr_parts; i++)
-		if (a->parts[i].number == number) return &a->parts[i];
-	return NULL;
+	int count = buffer_read_int32(r);
+	buffer_skip(r, (size_t)count * 4);
 }
-static struct ex_tree *child(struct ex_tree *t, const char *key)
+
+static void pact_skip(struct buffer *r, const char *schema)
 {
-	if (!t || t->is_leaf) return NULL;
-	return ex_tree_get_child(t, key);
-}
-static struct ex_value *field(struct ex_tree *t, const char *key)
-{
-	struct ex_tree *n = child(t, key);
-	return n && n->is_leaf ? &n->leaf.value : NULL;
-}
-static int integer(struct ex_tree *t, const char *key, int fallback)
-{
-	struct ex_value *v = field(t, key);
-	return v && v->type == EX_INT ? v->i : fallback;
-}
-static void load_intent(struct activity_part *part, struct ex_tree *t)
-{
-	const char *destination_key = "\xdf\x77\xd2\xc6\xcf\xc8" /* 遷移先 */;
-	const char *method_key = "\xc7\xa8\xd2\xc6\xb7\xbd\xb7\xa8" /* 迁移方法 */;
-	struct ex_tree *legacy = child(t,"\xa5\xa4\xa5\xf3\xa5\xc6\xa5\xf3\xa5\xc8\xc7\xe9\x88\xf3" /* インテント情報 */);
-	if (!child(t,destination_key) && !child(t,method_key) && legacy) {
-		t = legacy;
-		/* Preserve recognition of older templates with a named intent marker. */
-		if (!child(t,destination_key) && !child(t,method_key)) {
-			part->has_intent = true;
-			return;
+	for (; *schema; schema++) {
+		switch (*schema) {
+		case 'i': case 'f': buffer_skip(r, 4); break;
+		case 'b': buffer_skip(r, 1); break;
+		case 's': buffer_skip_string(r); break;
 		}
 	}
-	struct ex_value *destinations = field(t,destination_key);
-	struct ex_value *method = field(t,method_key);
-	if (!destinations || destinations->type != EX_LIST || !destinations->list
-			|| !method || method->type != EX_INT || method->i < 0 || method->i > 2)
+}
+
+static struct string *pact_string(struct buffer *r)
+{
+	return cstr_to_string(buffer_skip_string(r));
+}
+
+static SDL_Rect pact_surface_rect(struct buffer *r)
+{
+	SDL_Rect rect;
+	rect.x = buffer_read_int32(r);
+	rect.y = buffer_read_int32(r);
+	rect.w = buffer_read_int32(r);
+	rect.h = buffer_read_int32(r);
+	return rect;
+}
+
+static void activity_set_surface(struct parts *p, int state, SDL_Rect rect)
+{
+	parts_set_surface_area(p, &p->sprites[state].common, rect.x, rect.y, rect.w, rect.h);
+}
+
+static void activity_set_cg(struct parts *p, int state, const char *name)
+{
+	struct string *s = cstr_to_string(name);
+	struct parts_cg *cg = parts_get_cg(p, state);
+	if (*name)
+		parts_cg_set(p, cg, s);
+	else
+		cg->name = string_ref(s);
+	free_string(s);
+}
+
+static void pact_sprite_cg(struct buffer *r, struct parts *p, int state)
+{
+	const char *name = buffer_skip_string(r);
+	int deform = buffer_read_int32(r);
+	SDL_Rect surface = pact_surface_rect(r);
+	if (!p)
 		return;
-	bool nonempty = false;
-	for (unsigned i = 0; i < destinations->list->nr_items; i++) {
-		struct ex_value *destination = ex_list_get(destinations->list,i);
-		if (!destination || destination->type != EX_STRING || !destination->s)
-			return;
-		nonempty |= destination->s->size != 0;
-	}
-	part->destinations = destinations->list;
-	part->intent_type = method->i;
-	/* AIN ignores empty destinations; methods 1 and 2 remove activities. */
-	part->has_intent = nonempty || method->i != 0;
+	activity_set_cg(p, state, name);
+	p->sprite_deform = deform;
+	activity_set_surface(p, state, surface);
 }
-static float real(struct ex_tree *t, const char *key, float fallback)
-{
-	struct ex_value *v = field(t, key);
-	if (!v) return fallback;
-	return v->type == EX_FLOAT ? v->f : v->type == EX_INT ? v->i : fallback;
-}
-static struct string *text(struct ex_tree *t, const char *key)
-{
-	struct ex_value *v = field(t, key);
-	return v && v->type == EX_STRING ? v->s : NULL;
-}
-static struct ex_value *item(struct ex_tree *t, const char *key, unsigned index)
-{
-	struct ex_value *v = field(t, key);
-	return v && v->type == EX_LIST ? ex_list_get(v->list, index) : NULL;
-}
-static float vector(struct ex_tree *t, const char *key, unsigned index, float fallback)
-{
-	struct ex_value *v = item(t, key, index);
-	if (!v) return fallback;
-	return v->type == EX_FLOAT ? v->f : v->type == EX_INT ? v->i : fallback;
-}
-static void font(int number, struct ex_tree *t, int state)
-{
-	PE_SetFont(number, integer(t,"\xd7\xd6\xcc\xe5\xc0\xe0\xd0\xcd" /* 字体类型 */,0), integer(t,"\xd7\xd6\xcc\xe5\xb3\xdf\xb4\xe7" /* 字体尺寸 */,16),
-		vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab" /* 字体颜色 */,0,255), vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab" /* 字体颜色 */,1,255),
-		vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab" /* 字体颜色 */,2,255), real(t,"\xd7\xd6\xcc\xe5\xb4\xd6\xcf\xb8" /* 字体粗细 */,0),
-		vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab" /* 字体描边色 */,0,0), vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab" /* 字体描边色 */,1,0),
-		vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab" /* 字体描边色 */,2,0), real(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf" /* 字体描边 */,0), state);
-	PE_SetTextCharSpace(number, integer(t,"\xd7\xd6\xbc\xe4\xbe\xe0" /* 字间距 */,0), state);
-	PE_SetTextLineSpace(number, integer(t,"\xd0\xd0\xbc\xe4\xbe\xe0" /* 行间距 */,0), state);
-}
-static bool load_state(int number, struct ex_tree *t, int state)
-{
-	int kind = integer(t,"\xb2\xbf\xbc\xfe\xc0\xe0\xd0\xcd" /* 部件类型 */,11);
-	struct string *s;
-	if (kind == 11) {
-		s = text(t,"\x43\x47\xc3\xfb" /* CG名 */);
-		/* Empty alternate images inherit the normal state of a template part. */
-		if (state > 1 && (!s || !s->size)) return true;
-		if (!PE_SetPartsCG(number,s,integer(t,"\x89\xe4\xd0\xce" /* 変形 */,0),state)) return false;
-	} else if (kind == 13) {
-		PE_SetComponentType(number,13,state);
-		font(number,child(t,"\xce\xc4\xb1\xbe\xd7\xb0\xef\x97" /* 文本装飾 */),state);
-		s = text(t,"\xce\xc4\xb1\xbe" /* 文本 */);
-		if (s && !PE_SetText(number,s,state)) return false;
-	} else if (kind == 18) {
-		/* Slider-style construction state with no CG assets attached; keep inert. */
-		return true;
-	} else {
-		WARNING("Unsupported activity state type: %d",kind);
-		return false;
-	}
-	int w = vector(t,"\xa5\xb5\xa9\x60\xa5\xd5\xa5\xa7\xa5\xa4\xa5\xb9\xa5\xa8\xa5\xea\xa5\xa2" /* サーフェイスエリア */,2,0);
-	int h = vector(t,"\xa5\xb5\xa9\x60\xa5\xd5\xa5\xa7\xa5\xa4\xa5\xb9\xa5\xa8\xa5\xea\xa5\xa2" /* サーフェイスエリア */,3,0);
-	if (w > 0 && h > 0) {
-		int x = vector(t,"\xa5\xb5\xa9\x60\xa5\xd5\xa5\xa7\xa5\xa4\xa5\xb9\xa5\xa8\xa5\xea\xa5\xa2" /* サーフェイスエリア */,0,0);
-		int y = vector(t,"\xa5\xb5\xa9\x60\xa5\xd5\xa5\xa7\xa5\xa4\xa5\xb9\xa5\xa8\xa5\xea\xa5\xa2" /* サーフェイスエリア */,1,0);
-		if (kind == 11) PE_SetPartsCGSurfaceArea(number,x,y,w,h,state);
-		else PE_SetPartsTextSurfaceArea(number,x,y,w,h,state);
-	}
-	return true;
-}
-static bool load_button(int number, struct ex_tree *t)
-{
-	struct string *skin = text(t,"\x43\x47\xc3\xfb" /* CG名 */);
-	struct string *label = text(t,"\xce\xc4\xb1\xbe" /* 文本 */);
-	int w = vector(t,"\xb3\xdf\xb4\xe7" /* 尺寸 */,0,0), h = vector(t,"\xb3\xdf\xb4\xe7" /* 尺寸 */,1,0);
-	struct cg_metrics m;
-	if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
-		return false;
-	/* An empty CG name means an imageless button; keep it without a skin. */
-	if (!skin || !skin->size) {
-		PE_SetClickable(number,integer(t,"\xd3\xd0\xd0\xa7" /* 有效 */,1));
-		return true;
-	}
-	/* Each button state is a separately named CG under the skin directory. */
-	const char *suffixes[] = {"\xa3\xaf\xcd\xa8\xb3\xa3" /* ／通常 */, "\xa3\xaf\xbf\xaa" /* ／开 */, "\xa3\xaf\xbb\xf7\xb5\xb9" /* ／击倒 */};
-	for (int state = 1; state <= 3; state++) {
-		PE_ClearPartsConstructionProcess(number,state);
-		PE_AddCreateToPartsConstructionProcess(number,w,h,state);
-		struct string *state_skin = string_dup(skin);
-		string_append_cstr(&state_skin,suffixes[state-1],strlen(suffixes[state-1]));
-		if (!asset_cg_get_metrics_by_name(state_skin->text,&m)) {
-			free_string(state_skin); return false;
-		}
-		PE_AddDrawCutCGToPartsConstructionProcess(number,state_skin,0,0,w,h,
-				0,0,m.w,m.h,1,state);
-		free_string(state_skin);
-		if (label && label->size) {
-			struct text_style ts = {
-				.face = integer(t,"\xd7\xd6\xcc\xe5\xc0\xe0\xd0\xcd" /* 字体类型 */,0),
-				.size = integer(t,"\xd7\xd6\xcc\xe5\xb3\xdf\xb4\xe7" /* 字体尺寸 */,16),
-				.scale_x = 1.0f, .space_scale_x = 1.0f,
-				.bold_width = real(t,"\xd7\xd6\xcc\xe5\xb4\xd6\xcf\xb8" /* 字体粗细 */,0)
-			};
-			int x = max(0,(w-(int)gfx_size_text(&ts,label->text))/2);
-			int y = max(0,(h-(int)ts.size)/2);
-			PE_AddDrawTextToPartsConstructionProcess(number,x,y,label,ts.face,ts.size,
-				vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab" /* 字体颜色 */,0,0),vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab" /* 字体颜色 */,1,0),
-				vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab" /* 字体颜色 */,2,0),ts.bold_width,
-				vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab" /* 字体描边色 */,0,0),vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab" /* 字体描边色 */,1,0),
-				vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab" /* 字体描边色 */,2,0),real(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf" /* 字体描边 */,0),
-				integer(t,"\xce\xc4\xd7\xd6\xbc\xe4\xbe\xe0" /* 文字间距 */,0),integer(t,"\xd0\xd0\xbc\xe4\xbe\xe0" /* 行间距 */,0),state);
-		}
-		if (!PE_BuildPartsConstructionProcess(number,state)) return false;
-	}
-	PE_SetClickable(number,integer(t,"\xd3\xd0\xd0\xa7" /* 有效 */,1));
-	return true;
-}
-static bool load_checkbox(int number, struct ex_tree *t)
-{
-	bool ok = PE_CreateCheckBox(number,text(t,"\x43\x47\xc3\xfb"),
-			vector(t,"\xb3\xdf\xb4\xe7",0,0),vector(t,"\xb3\xdf\xb4\xe7",1,0),
-			integer(t,"\x43\x68\x65\x63\x6b\xd7\xb4\xcc\xac",0),integer(t,"\xb0\xb4\xc5\xa5\xc4\xa3\xca\xbd",0),
-			vector(t,"\xb0\xb4\xc5\xa5\xd1\xd5\xc9\xab",0,255),vector(t,"\xb0\xb4\xc5\xa5\xd1\xd5\xc9\xab",1,255),
-			vector(t,"\xb0\xb4\xc5\xa5\xd1\xd5\xc9\xab",2,255));
-	struct string *label = text(t,"\xce\xc4\xb1\xbe" /* 文本 */);
-	if (!ok || !label || !label->size) return ok;
-	struct text_style ts = {
-		.face = integer(t,"\xd7\xd6\xcc\xe5\xc0\xe0\xd0\xcd",0),
-		.size = integer(t,"\xd7\xd6\xcc\xe5\xb3\xdf\xb4\xe7",16),
-		.bold_width = real(t,"\xd7\xd6\xcc\xe5\xb4\xd6\xcf\xb8",0),
-		.color = { vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab",0,0),
-			vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab",1,0),
-			vector(t,"\xd7\xd6\xcc\xe5\xd1\xd5\xc9\xab",2,0),255 },
-		.edge_color = { vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab",0,0),
-			vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab",1,0),
-			vector(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf\xc9\xab",2,0),255 },
-		.scale_x = 1.0f, .space_scale_x = 1.0f,
-		.font_spacing = integer(t,"\xce\xc4\xd7\xd6\xbc\xe4\xbe\xe0",0)
-	};
-	text_style_set_edge_width(&ts,real(t,"\xd7\xd6\xcc\xe5\xc3\xe8\xb1\xdf",0));
-	return parts_checkbox_set_text(parts_get(number),label,&ts,integer(t,"\xd0\xd0\xbc\xe4\xbe\xe0",0));
 
-}
-static bool load_layout_box(int number, struct ex_tree *t)
+struct pact_text_decoration {
+	int face;
+	int size;
+	SDL_Color color;
+	float bold_width;
+	float edge_width;
+	SDL_Color edge_color;
+	int font_spacing;
+	int line_space;
+};
+
+static SDL_Color pact_color(struct buffer *r)
 {
-	if (integer(t,"\xbb\xbb\xd0\xd0\xb3\xdf\xb4\xe7\xa4\xf2\xa5\xec\xa9\x60\xa5\xc8\xa4\xc8\xa4\xb7\xa4\xc6\xd5\x4a\xd7\x52\xa4\xb9\xa4\xeb",0))
+	int red = buffer_read_int32(r);
+	int green = buffer_read_int32(r);
+	int blue = buffer_read_int32(r);
+	return (SDL_Color){red, green, blue, 255};
+}
+
+static SDL_Color pact_color_bgr(struct buffer *r)
+{
+	int blue = buffer_read_int32(r);
+	int green = buffer_read_int32(r);
+	int red = buffer_read_int32(r);
+	return (SDL_Color){red, green, blue, 255};
+}
+
+static struct pact_text_decoration pact_decoration(struct buffer *r)
+{
+	struct pact_text_decoration d;
+	d.face = buffer_read_int32(r);
+	d.size = buffer_read_int32(r);
+	d.color = pact_color(r);
+	d.bold_width = buffer_read_float(r);
+	d.edge_width = buffer_read_float(r);
+	d.edge_color = pact_color(r);
+	d.font_spacing = buffer_read_int32(r);
+	d.line_space = buffer_read_int32(r);
+	return d;
+}
+
+static void pact_sprite_text(struct buffer *r, struct parts *p, int state)
+{
+	struct pact_text_decoration d = pact_decoration(r);
+	pact_decoration(r);  // ruby decoration
+	pact_skip(r, "biii");  // count return, elapsed time, show time, text pos
+	SDL_Rect surface = pact_surface_rect(r);
+	int nr_highlights = buffer_read_int32(r);
+	buffer_skip(r, (size_t)nr_highlights * 20);  // start, length, r, g, b
+	struct string *text = pact_string(r);
+	pact_skip(r, "bb");  // enable tag, join dashes
+	if (p) {
+		struct parts_text *t = parts_get_text(p, state);
+		t->ts.face = d.face;
+		t->ts.size = d.size;
+		t->ts.color = d.color;
+		t->ts.bold_width = d.bold_width;
+		t->ts.weight = d.bold_width * 1000;
+		text_style_set_edge_width(&t->ts, d.edge_width);
+		t->ts.edge_color = d.edge_color;
+		t->ts.font_spacing = d.font_spacing;
+		t->line_space = d.line_space;
+		parts_text_append(p, t, text);
+		activity_set_surface(p, state, surface);
+	}
+	free_string(text);
+}
+
+static void pact_sprite_rect(struct buffer *r, struct parts *p, int state)
+{
+	pact_skip(r, "bffffffff");  // detection mode, 4 vertices (x, y)
+	SDL_Rect surface = pact_surface_rect(r);
+	if (!p)
+		return;
+	parts_get_sprite(p, state, PARTS_SPRITE_RECT_DETECTION);
+	activity_set_surface(p, state, surface);
+}
+
+static void pact_process_dest(struct buffer *r, struct parts_cp_command *cmd)
+{
+	cmd->dx = buffer_read_int32(r);
+	cmd->dy = buffer_read_int32(r);
+	cmd->dw = buffer_read_int32(r);
+	cmd->dh = buffer_read_int32(r);
+}
+
+static void pact_process_color(struct buffer *r, struct parts_cp_command *cmd)
+{
+	cmd->r = buffer_read_int32(r);
+	cmd->g = buffer_read_int32(r);
+	cmd->b = buffer_read_int32(r);
+}
+
+static void pact_process_text(struct buffer *r, struct parts_cp_command *cmd)
+{
+	cmd->dx = buffer_read_int32(r);
+	cmd->dy = buffer_read_int32(r);
+	cmd->text = pact_string(r);
+	cmd->font_type = buffer_read_int32(r);
+	cmd->font_size = buffer_read_int32(r);
+	cmd->font_r = buffer_read_int32(r);
+	cmd->font_g = buffer_read_int32(r);
+	cmd->font_b = buffer_read_int32(r);
+	cmd->bold_weight = buffer_read_float(r);
+	cmd->edge_r = buffer_read_int32(r);
+	cmd->edge_g = buffer_read_int32(r);
+	cmd->edge_b = buffer_read_int32(r);
+	cmd->edge_weight = buffer_read_float(r);
+	cmd->char_space = buffer_read_int32(r);
+	cmd->line_space = buffer_read_int32(r);
+}
+
+static void pact_process_cut_cg(struct buffer *r, struct parts_cp_command *cmd)
+{
+	cmd->cg_name = pact_string(r);
+	pact_process_dest(r, cmd);
+	cmd->sx = buffer_read_int32(r);
+	cmd->sy = buffer_read_int32(r);
+	cmd->sw = buffer_read_int32(r);
+	cmd->sh = buffer_read_int32(r);
+	cmd->interp_type = buffer_read_int32(r);
+}
+
+static bool pact_process(struct buffer *r, struct parts *p, int state)
+{
+	struct parts_cp_command cmd = { .type = buffer_read_int32(r) };
+	switch (cmd.type) {
+	case PARTS_CP_CMD_CREATE:
+	case PARTS_CP_CMD_CREATE_PIXEL_ONLY:
+		cmd.dw = buffer_read_int32(r);
+		cmd.dh = buffer_read_int32(r);
+		break;
+	case PARTS_CP_CMD_CREATE_CG:
+		cmd.cg_name = pact_string(r);
+		break;
+	case PARTS_CP_CMD_FILL:
+	case PARTS_CP_CMD_DRAW_RECT:
+		pact_process_dest(r, &cmd);
+		pact_process_color(r, &cmd);
+		break;
+	case PARTS_CP_CMD_FILL_ALPHA_COLOR:
+	case PARTS_CP_CMD_FILL_WITH_ALPHA:
+		pact_process_dest(r, &cmd);
+		pact_process_color(r, &cmd);
+		cmd.a = buffer_read_int32(r);
+		break;
+	case PARTS_CP_CMD_FILL_AMAP:
+		pact_process_dest(r, &cmd);
+		cmd.a = buffer_read_int32(r);
+		break;
+	case PARTS_CP_CMD_DRAW_TEXT:
+	case PARTS_CP_CMD_COPY_TEXT:
+		pact_process_text(r, &cmd);
+		break;
+	case PARTS_CP_CMD_CUT_CG_BLEND:
+	case PARTS_CP_CMD_CUT_CG_COPY:
+	case PARTS_CP_CMD_CUT_CG_SCALE_BLEND:
+	case PARTS_CP_CMD_CUT_CG_SCALE_COPY:
+		pact_process_cut_cg(r, &cmd);
+		break;
+	case PARTS_CP_CMD_GRAY_FILTER:
+		pact_process_dest(r, &cmd);
+		cmd.full_size = buffer_read_u8(r);
+		break;
+	case PARTS_CP_CMD_FILL_GRADATION_HORIZON:
+		pact_skip(r, "iiiiiiiiii");
+		break;
+	case PARTS_CP_CMD_ADD_FILTER:
+	case PARTS_CP_CMD_MUL_FILTER:
+		pact_skip(r, "iiiiiiib");
+		break;
+	case PARTS_CP_CMD_DRAW_LINE:
+		pact_skip(r, "iiiiiiii");
+		break;
+	default:
+		WARNING("Unsupported construction process command %d", cmd.type);
 		return false;
-	PE_SetComponentType(number,8,1);
-	PE_SetLayoutBoxLayoutType(number,integer(t,"\xb2\xbc\xbe\xd6\xc0\xe0\xd0\xcd",0));
-	PE_SetLayoutBoxReturn(number,integer(t,"\xbb\xbb\xd0\xd0\xd0\xed\xbf\xc9",0),integer(t,"\xbb\xbb\xd0\xd0\xb3\xdf\xb4\xe7",0));
-	PE_SetLayoutBoxAlign(number,integer(t,"\xd6\xc3\xb7\xc5",1));
-	PE_set_layoutbox_padding(number,vector(t,"\xa5\xd1\xa5\xc7\xa5\xa3\xa5\xf3\xa5\xb0",0,0),vector(t,"\xa5\xd1\xa5\xc7\xa5\xa3\xa5\xf3\xa5\xb0",1,0),
-			vector(t,"\xa5\xd1\xa5\xc7\xa5\xa3\xa5\xf3\xa5\xb0",2,0),vector(t,"\xa5\xd1\xa5\xc7\xa5\xa3\xa5\xf3\xa5\xb0",3,0));
+	}
+	if (p)
+		PE_add_construct_process(p->no, state + 1, &cmd);
+	if (cmd.text)
+		free_string(cmd.text);
+	if (cmd.cg_name)
+		free_string(cmd.cg_name);
 	return true;
 }
-static bool load_component(int number, struct ex_tree *t)
+
+static bool pact_sprite_construction(struct buffer *r, struct parts *p, int state)
 {
-	struct ex_tree *kind = child(t,"\xb7\x4e\xee\x90\x84\x65\xc7\xe9\x88\xf3" /* 種類別情報 */);
-	if (!kind) return false;
-	switch (integer(kind,"\xb2\xbf\xbc\xfe\xc0\xe0\xd0\xcd" /* 部件类型 */,-1)) {
-	case 10:
-		return load_state(number,child(kind,"\xcd\xa8\xb3\xa3\xd7\xb4\xcc\xac" /* 通常状态 */),1)
-			&& load_state(number,child(kind,"\xd6\xb8\xd5\xeb\xd2\xc6\xc8\xeb\xd7\xb4\xcc\xac" /* 指针移入状态 */),2)
-			&& load_state(number,child(kind,"\xb0\xb4\xbc\xfc\xb0\xb4\xcf\xc2\xd7\xb4\xcc\xac" /* 按键按下状态 */),3);
-	case 0:
-		return load_button(number,kind);
-	case 1:
-		return load_checkbox(number,kind);
-	case 8:
-		return load_layout_box(number,kind);
-	case 3:
-		return PE_CreateHScrollbar(number,text(kind,"\x43\x47\xc3\xfb" /* CG名 */),
-				integer(kind,"\xb3\xa4\xb6\xc8" /* 长度 */,0),integer(kind,"\xb7\xf9" /* 幅 */,0),
-				integer(kind,"\xc7\xb0\xb3\xdf\xb4\xe7" /* 前尺寸 */,0),integer(kind,"\xb4\xce\xb3\xdf\xb4\xe7" /* 次尺寸 */,0),
-				integer(kind,"\xc8\xab\xcc\xe5\xa5\xb9\xa5\xaf\xa5\xed\xa9\x60\xa5\xeb\xc1\xbf" /* 全体スクロール量 */,0),integer(kind,"\xcf\xd4\xca\xbe\xc1\xbf" /* 显示量 */,0),
-				integer(kind,"\xb9\xf6\xb6\xaf\xce\xbb\xd6\xc3" /* 滚动位置 */,0),integer(kind,"\xb0\xb4\xc5\xa5\xb5\xe3\xbb\xf7\xd2\xc6\xb6\xaf\xc1\xbf" /* 按钮点击移动量 */,1));
-	case 2:
-		/* An empty CG name means an imageless scrollbar part: keep it without a skin. */
-		{ struct string *cg = text(kind,"\x43\x47\xc3\xfb" /* CG名 */); if (!cg || !cg->size) return true; }
-		return PE_CreateVScrollbar(number,text(kind,"\x43\x47\xc3\xfb" /* CG名 */),
-				integer(kind,"\xb7\xf9" /* 幅 */,0),integer(kind,"\xb3\xa4\xb6\xc8" /* 长度 */,0),
-				integer(kind,"\xc7\xb0\xb3\xdf\xb4\xe7" /* 前尺寸 */,0),integer(kind,"\xb4\xce\xb3\xdf\xb4\xe7" /* 次尺寸 */,0),
-				integer(kind,"\xc8\xab\xcc\xe5\xa5\xb9\xa5\xaf\xa5\xed\xa9\x60\xa5\xeb\xc1\xbf" /* 全体スクロール量 */,0),integer(kind,"\xcf\xd4\xca\xbe\xc1\xbf" /* 显示量 */,0),
-				integer(kind,"\xb9\xf6\xb6\xaf\xce\xbb\xd6\xc3" /* 滚动位置 */,0),integer(kind,"\xb0\xb4\xc5\xa5\xb5\xe3\xbb\xf7\xd2\xc6\xb6\xaf\xc1\xbf" /* 按钮点击移动量 */,1));
-	case 9:
-		/* Kind 9 is a logical control part with no CG or size fields; keep it inert. */
+	if (p)
+		parts_get_construction_process(p, state);
+	int count = buffer_read_int32(r);
+	for (int i = 0; i < count; i++) {
+		if (!pact_process(r, p, state))
+			return false;
+	}
+	SDL_Rect surface = pact_surface_rect(r);
+	if (p) {
+		parts_build_construction_process(p, &p->sprites[state].cproc);
+		activity_set_surface(p, state, surface);
+	}
+	return true;
+}
+
+static void pact_sprite_flat(struct buffer *r, struct parts *p, int state)
+{
+	struct string *name = pact_string(r);
+	SDL_Rect surface = pact_surface_rect(r);
+	for (int list = 0; list < 2; list++) {
+		int count = buffer_read_int32(r);
+		for (int i = 0; i < count; i++)
+			pact_skip(r, "ss");  // resource substitutions
+	}
+	float speed = buffer_read_float(r);
+	if (p) {
+		struct parts_flat *f = parts_get_flat(p, state);
+		if (name->size)
+			parts_flat_load(p, f, name);
+		f->update_speed_rate = speed;
+		activity_set_surface(p, state, surface);
+	}
+	free_string(name);
+}
+
+static bool pact_sprite(struct buffer *r, struct parts *p, int state)
+{
+	int type = buffer_read_int32(r);
+	switch (type) {
+	case PACT_SPRITE_CG:
+		pact_sprite_cg(r, p, state);
+		return true;
+	case PACT_SPRITE_TEXT:
+		pact_sprite_text(r, p, state);
+		return true;
+	case PACT_SPRITE_RECT:
+		pact_sprite_rect(r, p, state);
+		return true;
+	case PACT_SPRITE_CONSTRUCTION:
+		return pact_sprite_construction(r, p, state);
+	case PACT_SPRITE_FLAT:
+		pact_sprite_flat(r, p, state);
 		return true;
 	default:
-		WARNING("Unsupported activity component kind");
+		WARNING("Unsupported sprite type %d", type);
 		return false;
 	}
 }
-static bool load_tree(struct parts_activity *a, struct ex_tree *t, int parent)
+
+static void pact_button(struct buffer *r, struct parts *p, bool checkbox)
 {
-	if (!t || t->is_leaf || a->nr_parts >= 4096) return false;
-	for (int i = 0; i < a->nr_parts; i++)
-		if (!strcmp(a->parts[i].name->text,t->name->text)) return false;
-	int number = PE_GetFreeNumber();
-	a->parts = xrealloc(a->parts,(a->nr_parts+1)*sizeof(*a->parts));
-	a->parts[a->nr_parts++] = (struct activity_part) {
-		.name = string_ref(t->name), .number = number
-	};
-	load_intent(&a->parts[a->nr_parts-1],t);
-	PE_SetPos(number,vector(t,"\xd7\xf8\xb1\xea" /* 坐标 */,0,0),vector(t,"\xd7\xf8\xb1\xea" /* 坐标 */,1,0));
-	if (!load_component(number,t)) return false;
-	PE_SetZ(number,vector(t,"\xd7\xf8\xb1\xea" /* 坐标 */,2,1));
-	PE_SetPartsOriginPosMode(number,integer(t,"\xd4\xad\xb5\xe3\xd7\xf8\xb1\xea\xc4\xa3\xca\xbd" /* 原点坐标模式 */,1));
-	PE_SetShow(number,integer(t,"\xcf\xd4\xca\xbe" /* 显示 */,1));
-	PE_SetAlpha(number,integer(t,"Alpha",255));
-	PE_SetAddColor(number,vector(t,"\xbc\xd3\xcb\xe3\xc9\xab" /* 加算色 */,0,0),vector(t,"\xbc\xd3\xcb\xe3\xc9\xab" /* 加算色 */,1,0),vector(t,"\xbc\xd3\xcb\xe3\xc9\xab" /* 加算色 */,2,0));
-	PE_SetMultiplyColor(number,vector(t,"\x81\x5c\xcb\xe3\xc9\xab" /* 乗算色 */,0,255),vector(t,"\x81\x5c\xcb\xe3\xc9\xab" /* 乗算色 */,1,255),vector(t,"\x81\x5c\xcb\xe3\xc9\xab" /* 乗算色 */,2,255));
-	parts_checkbox_apply_color(parts_get(number));
-	PE_SetPartsDrawFilter(number,integer(t,"\xbb\xe6\xd6\xc6\xc2\xcb\xbe\xb5" /* 绘制滤镜 */,0));
-	PE_SetPartsMagX(number,vector(t,"\x92\x88\xb4\xf3\xbf\x73\xd0\xa1" /* 拡大縮小 */,0,1));
-	PE_SetPartsMagY(number,vector(t,"\x92\x88\xb4\xf3\xbf\x73\xd0\xa1" /* 拡大縮小 */,1,1));
-	if (vector(t,"\xd0\xfd\xd7\xaa" /* 旋转 */,0,0))
-		PE_SetPartsRotateX(number,vector(t,"\xd0\xfd\xd7\xaa" /* 旋转 */,0,0));
-	if (vector(t,"\xd0\xfd\xd7\xaa" /* 旋转 */,1,0))
-		PE_SetPartsRotateY(number,vector(t,"\xd0\xfd\xd7\xaa" /* 旋转 */,1,0));
-	PE_SetPartsRotateZ(number,vector(t,"\xd0\xfd\xd7\xaa" /* 旋转 */,2,0));
-	PE_SetComponentMargin(number,vector(t,"\xcd\xe2\xb1\xdf\xbe\xe0" /* 外边距 */,0,0),vector(t,"\xcd\xe2\xb1\xdf\xbe\xe0" /* 外边距 */,1,0),vector(t,"\xcd\xe2\xb1\xdf\xbe\xe0" /* 外边距 */,2,0),vector(t,"\xcd\xe2\xb1\xdf\xbe\xe0" /* 外边距 */,3,0));
-	PE_SetPartsPixelDecide(number,integer(t,"\xca\xf3\xb1\xea\xd6\xb8\xd5\xeb\xcf\xf1\xcb\xd8\xc5\xd0\xb6\xa8" /* 鼠标指针像素判定 */,0));
-	PE_SetPassCursor(number,integer(t,"\xd6\xb8\xd5\xeb\xd2\xc6\xc8\xeb\xcd\xb8\xc3\xf7" /* 指针移入透明 */,0));
-	if (integer(t,"\xa5\xaf\xa5\xea\xa5\xc3\xa5\xaf\xd0\xed\xbf\xc9" /* クリック许可 */,0)) PE_SetClickable(number,true);
-	PE_SetDrag(number,integer(t,"\xcd\xcf\xd7\xa7" /* 拖拽 */,0));
-	PE_SetPartsMessageWindowShowLink(number,integer(t,"\xb6\xd4\xb0\xd7\xb4\xb0\xbf\xda\xcf\xd4\xca\xbe\xc1\xaa\xb6\xaf" /* 对白窗口显示联动 */,0));
-	if (parent >= 0) PE_SetParentPartsNumber(number,parent);
-	struct ex_tree *children = child(t,"\xd7\xd3\xb2\xbf\xbc\xfe" /* 子部件 */);
-	if (children && !children->is_leaf)
-		for (unsigned i = 0; i < children->nr_children; i++)
-			if (!load_tree(a,&children->children[i],number)) return false;
+	struct parts_button *button = checkbox ? NULL : parts_get_button(p);
+	struct parts_checkbox *cb = checkbox ? parts_get_checkbox(p) : NULL;
+	struct parts_button_style *s = checkbox ? &cb->style : &button->style;
+	s->w = buffer_read_int32(r);
+	s->h = buffer_read_int32(r);
+	if (checkbox)
+		cb->checked = buffer_read_u8(r);
+	else
+		button->enabled = buffer_read_u8(r);
+	s->r = buffer_read_int32(r);
+	s->g = buffer_read_int32(r);
+	s->b = buffer_read_int32(r);
+	s->font.face = buffer_read_int32(r);
+	s->font.size = buffer_read_int32(r);
+	s->font.color = pact_color_bgr(r);
+	s->font.bold_width = buffer_read_float(r);
+	text_style_set_edge_width(&s->font, buffer_read_float(r));
+	s->font.edge_color = pact_color_bgr(r);
+	free_string(s->cg_name);
+	free_string(s->flat_name);
+	free_string(s->text);
+	s->cg_name = pact_string(r);
+	s->flat_name = pact_string(r);
+	s->text = pact_string(r);
+	s->text_align = buffer_read_int32(r);
+	if (checkbox)
+		cb->button_mode = buffer_read_u8(r);
+	s->font.font_spacing = buffer_read_int32(r);
+	s->line_space = buffer_read_int32(r);
+	if (checkbox)
+		parts_checkbox_rebuild(p);
+	else
+		parts_button_rebuild(p);
+}
+
+static void pact_scrollbar(struct buffer *r, struct parts *p, bool horizontal)
+{
+	struct parts_scrollbar *s = parts_get_scrollbar(p, horizontal);
+	s->length = buffer_read_int32(r);
+	s->thickness = buffer_read_int32(r);
+	s->leading = buffer_read_int32(r);
+	s->trailing = buffer_read_int32(r);
+	s->total_size = buffer_read_int32(r);
+	s->view_size = buffer_read_int32(r);
+	s->pos = buffer_read_int32(r);
+	s->rate = buffer_read_float(r);
+	s->move_size = buffer_read_int32(r);
+	free_string(s->cg_name);
+	s->cg_name = pact_string(r);
+	buffer_skip_string(r); // Flat-backed scrollbar rendering is not implemented.
+	parts_scrollbar_rebuild(p);
+}
+
+static void pact_layoutbox(struct buffer *r, struct parts *p)
+{
+	struct parts_layoutbox *l = parts_get_layoutbox(p);
+	l->layout_type = buffer_read_int32(r);
+	l->wrap = buffer_read_u8(r);
+	l->wrap_size = buffer_read_float(r);
+	pact_skip(r, "b");  // ReturnSizeForRate
+	l->align = buffer_read_int32(r);
+	l->padding_top = buffer_read_int32(r);
+	l->padding_bottom = buffer_read_int32(r);
+	l->padding_left = buffer_read_int32(r);
+	l->padding_right = buffer_read_int32(r);
+}
+
+static bool pact_sprite_component(struct buffer *r, struct parts *p)
+{
+	pact_skip(r, "b");  // !lock_input_state (unused)
+	int count = buffer_read_int32(r);
+	for (int i = 0; i < count; i++) {
+		// Slot 0 is unused.
+		int state = i - 1;
+		if (!pact_sprite(r, parts_state_valid(state) ? p : NULL, state))
+			return false;
+	}
 	return true;
 }
-static void free_activity(struct parts_activity *a)
+
+static bool pact_component(struct buffer *r, struct parts *p, int *component_type)
 {
-	for (int i = 0; i < a->nr_parts; i++) free_string(a->parts[i].name);
-	free(a->parts); free(a->endkeys); free_string(a->name);
-	ex_free(a->data); free(a);
+	int type = *component_type = buffer_read_int32(r);
+	switch (type) {
+	case PACT_COMPONENT_BUTTON:
+	case PACT_COMPONENT_CHECKBOX:
+		pact_button(r, p, type == PACT_COMPONENT_CHECKBOX);
+		return true;
+	case PACT_COMPONENT_VSCROLLBAR:
+	case PACT_COMPONENT_HSCROLLBAR:
+		pact_scrollbar(r, p, type == PACT_COMPONENT_HSCROLLBAR);
+		return true;
+	case PACT_COMPONENT_MULTILINE_TEXT:
+		pact_skip(r, "iiiiiiiffiiibsiiiiiiiiiiiiiiisii");
+		return true;
+	case PACT_COMPONENT_LAYOUTBOX:
+		pact_layoutbox(r, p);
+		return true;
+	case PACT_COMPONENT_RADIOBOX:
+		pact_skip_int_list(r);  // radio member numbers (unused for .pact)
+		parts_get_radiobox(p);
+		return true;
+	case PACT_COMPONENT_SPRITE:
+		return pact_sprite_component(r, p);
+	default:
+		WARNING("Unsupported component type %d", type);
+		return false;
+	}
 }
-static bool load_ex(struct string *name, struct ex *ex)
+
+static void pact_skip_motion_entries(struct buffer *r)
 {
-	struct ex_tree *tree = ex_get_tree(ex,"\xbb\xee\xb6\xaf" /* 活动 */);
-	struct ex_list *keys = ex_get_list(ex,"\xbd\xe1\xca\xf8\xa5\xad\xa9\x60" /* 结束キー */);
-	if (!name || !name->size || find_activity(name) || !tree || tree->is_leaf || !tree->nr_children || !keys || keys->nr_items > 256) {
-		ex_free(ex); return false;
+	int count = buffer_read_int32(r);
+	for (int i = 0; i < count; i++)
+		pact_skip(r, "ssiiii");
+}
+
+static void pact_skip_motion(struct buffer *r)
+{
+	pact_skip_motion_entries(r);
+	int count = buffer_read_int32(r);
+	for (int i = 0; i < count; i++)
+		pact_skip_motion_entries(r);
+}
+
+static void pact_common(struct buffer *r, struct parts *p)
+{
+	p->delegate_index = buffer_read_int32(r);
+	p->want_save = buffer_read_u8(r);
+	p->lock_input_state = buffer_read_u8(r);
+	p->local.pos.x = buffer_read_float(r);
+	p->local.pos.y = buffer_read_float(r);
+	p->local.z = buffer_read_int32(r);
+	p->origin_mode = buffer_read_int32(r);
+	p->local.show = buffer_read_u8(r);
+	p->message_window = buffer_read_u8(r);
+	p->local.alpha = buffer_read_int32(r);
+	p->local.add_color.r = buffer_read_int32(r);
+	p->local.add_color.g = buffer_read_int32(r);
+	p->local.add_color.b = buffer_read_int32(r);
+	p->local.multiply_color.r = buffer_read_int32(r);
+	p->local.multiply_color.g = buffer_read_int32(r);
+	p->local.multiply_color.b = buffer_read_int32(r);
+	p->draw_filter = buffer_read_int32(r);
+	p->local.scale.x = buffer_read_float(r);
+	p->local.scale.y = buffer_read_float(r);
+	p->local.rotation.x = buffer_read_float(r);
+	p->local.rotation.y = buffer_read_float(r);
+	p->local.rotation.z = buffer_read_float(r);
+	p->margin_top = buffer_read_int32(r);
+	p->margin_bottom = buffer_read_int32(r);
+	p->margin_left = buffer_read_int32(r);
+	p->margin_right = buffer_read_int32(r);
+	pact_skip(r, "iiiiii");  // link part numbers (unused for .pact)
+	pact_skip(r, "ibi");  // texture filter, mipmap, message skip speedup
+	pact_skip(r, "i");  // parent (unused for .pact)
+	pact_skip_int_list(r);  // children (unused for .pact)
+	pact_skip(r, "ii");  // unknown
+	for (int i = 0; i < PACT_NR_MOTIONS; i++)
+		pact_skip_motion(r);
+	pact_skip(r, "ii");  // unknown
+	for (int i = 0; i < PACT_NR_MOTIONS; i++)
+		pact_skip_motion(r);
+	pact_skip_int_list(r);  // unknown
+	pact_skip_int_list(r);  // unknown
+	p->clickable = buffer_read_u8(r);
+	p->pass_cursor = buffer_read_u8(r);
+	p->draggable = buffer_read_u8(r);
+	pact_skip(r, "bb");  // unknown
+	for (int state = 0; state <= PARTS_NR_STATES; state++) {
+		struct string *name = cstr_to_string(buffer_skip_string(r));
+		// Slot 0 is unused.
+		if (state != 0)
+			PE_SetPartsSoundName(p->no, name, state);
+		free_string(name);
 	}
-	struct parts_activity *a = xcalloc(1,sizeof(*a));
-	a->name = string_dup(name); a->data = ex;
-	a->nr_endkeys = keys->nr_items;
-	a->endkeys = xcalloc(keys->nr_items,sizeof(int));
-	for (unsigned i = 0; i < keys->nr_items; i++) {
-		struct ex_value *key = ex_list_get(keys,i);
-		if (!key || key->type != EX_INT || key->i < 0 || key->i > 255) goto error;
-		a->endkeys[i] = key->i;
+	pact_skip(r, "iiii");  // ResetTimerByChangeInputStatus for each state
+}
+
+static bool pact_part(struct buffer *r, struct activity_part *part)
+{
+	part->number = PE_GetFreeNumber();
+	part->name = buffer_skip_string(r);
+	part->children = pact_names(r);
+	for (int i = 0; i < PACT_NR_LINKS; i++) {
+		if (buffer_read_u8(r))
+			part->links[i] = buffer_skip_string(r);
 	}
-	for (unsigned i = 0; i < tree->nr_children; i++)
-		if (!load_tree(a,&tree->children[i],-1)) goto error;
-	PE_UpdateComponent(0);
-	a->next = activities; activities = a;
+	struct parts *p = parts_get(part->number);
+	pact_common(r, p);
+	int component_type;
+	if (!pact_component(r, p, &component_type))
+		return false;
+	if (component_type == PACT_COMPONENT_RADIOBOX)
+		part->radio_members = pact_names(r);
+	parts_component_dirty(p);
+	parts_dirty(p);
 	return true;
-error:
-	for (int i = a->nr_parts-1; i >= 0; i--) PE_ReleaseParts(a->parts[i].number);
-	free_activity(a);
-	return false;
 }
-bool PE_ReadActivityFile(struct string *name, struct string *filename)
+
+static void pact_intents(struct buffer *r, struct activity *a)
 {
-	if (!name || !name->size || find_activity(name) || !filename) return false;
-	struct archive_data *d = asset_get_by_name(ASSET_PACT,filename->text,NULL);
-	if (!d) return false;
-	struct ex *ex = ex_read(d->data,d->size);
-	archive_free_data(d);
-	return ex && load_ex(name,ex);
-}
-bool PE_IsExistActivity(struct string *name) { return find_activity(name) != NULL; }
-int PE_NumofActivityParts(struct string *name) {
-	struct parts_activity *a = find_activity(name); return a ? a->nr_parts : 0;
-}
-bool PE_GetActivityParts(int index, struct string *name, struct string **part_name, int *number)
-{
-	struct parts_activity *a = find_activity(name);
-	if (!a || index < 0 || index >= a->nr_parts || !part_name || !number) return false;
-	free_string(*part_name); *part_name = string_ref(a->parts[index].name);
-	*number = a->parts[index].number; return true;
-}
-bool PE_IsExistActivityPartsByName(struct string *name, struct string *part)
-{ return find_part(find_activity(name),part) != NULL; }
-int PE_GetActivityPartsNumber(struct string *name, struct string *part) {
-	struct activity_part *p = find_part(find_activity(name),part); return p ? p->number : 0;
-}
-bool PE_IsExistActivityPartsByNumber(struct string *name, int number)
-{ return find_part_number(find_activity(name),number) != NULL; }
-void PE_GetActivityPartsName(struct string **out, struct string *name, int number)
-{
-	if (!out) return;
-	struct activity_part *p = find_part_number(find_activity(name),number);
-	struct string *result = p ? string_ref(p->name) : cstr_to_string("");
-	free_string(*out); *out = result;
-}
-int PE_NumofActivityIntentDataDestination(struct string *name, struct string *part)
-{
-	struct activity_part *p = find_part(find_activity(name),part);
-	return p && p->destinations ? p->destinations->nr_items : 0;
-}
-void PE_GetActivityIntentDataDestination(struct string **out, int index,
-		struct string *name, struct string *part)
-{
-	if (!out) return;
-	struct activity_part *p = find_part(find_activity(name),part);
-	struct ex_value *value = p && p->destinations && index >= 0
-		? ex_list_get(p->destinations,index) : NULL;
-	struct string *result = value && value->type == EX_STRING
-		? string_ref(value->s) : cstr_to_string("");
-	free_string(*out); *out = result;
-}
-int PE_GetActivityIntentDataType(struct string *name, struct string *part)
-{
-	struct activity_part *p = find_part(find_activity(name),part);
-	return p ? p->intent_type : 0;
-}
-bool PE_IsExistActivityIntentData(struct string *name, struct string *part) {
-	struct activity_part *p = find_part(find_activity(name),part); return p && p->has_intent;
-}
-int PE_NumofActivityEndKey(struct string *name) {
-	struct parts_activity *a = find_activity(name); return a ? a->nr_endkeys : 0;
-}
-int PE_GetActivityEndKey(struct string *name, int index) {
-	struct parts_activity *a = find_activity(name);
-	return a && index >= 0 && index < a->nr_endkeys ? a->endkeys[index] : 0;
-}
-static bool owns_part(struct parts_activity *a, struct parts *p)
-{
-	for (struct parts *ancestor = p; ancestor; ancestor = ancestor->parent)
-		for (int i = 0; i < a->nr_parts; i++)
-			if (ancestor->no == a->parts[i].number) return true;
-	return false;
-}
-bool PE_ReleaseActivity(struct string *name, struct page **erased)
-{
-	struct parts_activity **link = &activities;
-	while (*link && (!name || strcmp((*link)->name->text,name->text))) link = &(*link)->next;
-	if (!*link) return false;
-	struct parts_activity *a = *link;
-	/* Resolve pending links before collecting dynamic children. */
-	PE_UpdateComponent(0);
-	int *numbers = NULL, count = 0;
-	struct parts *p;
-	PARTS_LIST_FOREACH(p) if (owns_part(a,p)) {
-		numbers = xrealloc(numbers,(count+1)*sizeof(int)); numbers[count++] = p->no;
+	a->nr_intents = buffer_read_int32(r);
+	a->intents = xcalloc(a->nr_intents, sizeof(*a->intents));
+	for (int i = 0; i < a->nr_intents; i++) {
+		a->intents[i].name = buffer_skip_string(r);
+		a->intents[i].destinations = pact_names(r);
+		a->intents[i].type = buffer_read_int32(r);
 	}
-	for (int i = count-1; i >= 0; i--) {
-		if (erased) *erased = array_pushback(*erased,(union vm_value){.i=numbers[i]},AIN_ARRAY_INT,-1);
-		PE_ReleaseParts(numbers[i]);
-	}
-	free(numbers); *link = a->next; free_activity(a); return true;
 }
-void PE_ActivityReset(void)
+
+static void pact_function_state(struct buffer *r, struct activity_function_state *s)
 {
-	while (activities) {
-		struct parts_activity *a = activities;
-		activities = a->next; free_activity(a);
+	s->state = buffer_read_int32(r);
+	s->nr_pairs = buffer_read_int32(r);
+	s->pairs = xcalloc(s->nr_pairs, sizeof(*s->pairs));
+	for (int i = 0; i < s->nr_pairs; i++) {
+		s->pairs[i].map_id = buffer_skip_string(r);
+		s->pairs[i].function = buffer_skip_string(r);
 	}
+}
+
+static void pact_functions(struct buffer *r, struct activity *a)
+{
+	a->nr_functions = buffer_read_int32(r);
+	a->functions = xcalloc(a->nr_functions, sizeof(*a->functions));
+	for (int i = 0; i < a->nr_functions; i++) {
+		struct activity_functions *f = &a->functions[i];
+		f->name = buffer_skip_string(r);
+		f->nr_states = buffer_read_int32(r);
+		f->states = xcalloc(f->nr_states, sizeof(*f->states));
+		for (int j = 0; j < f->nr_states; j++)
+			pact_function_state(r, &f->states[j]);
+	}
+}
+
+static void pact_end_keys(struct buffer *r, struct activity *a)
+{
+	a->nr_end_keys = buffer_read_int32(r);
+	a->end_keys = xcalloc(a->nr_end_keys, sizeof(*a->end_keys));
+	for (int i = 0; i < a->nr_end_keys; i++)
+		a->end_keys[i] = buffer_read_int32(r);
+}
+
+static struct activity_part *activity_find_part_by_name(struct activity *a, const char *name)
+{
+	for (int i = 0; i < a->nr_parts; i++) {
+		if (!strcmp(a->parts[i].name, name))
+			return &a->parts[i];
+	}
+	return NULL;
+}
+
+static int activity_part_number(struct activity *a, const char *name)
+{
+	struct activity_part *part = name ? activity_find_part_by_name(a, name) : NULL;
+	return part ? part->number : 0;
+}
+
+static bool activity_restore_radiobox(struct activity *a, struct activity_part *entry)
+{
+	int count = entry->radio_members.count;
+	if (!count)
+		return true;
+	int *members = xcalloc(count, sizeof(*members));
+	for (int i = 0; i < count; i++) {
+		members[i] = activity_part_number(a, entry->radio_members.values[i]);
+		if (!members[i]) {
+			free(members);
+			return false;
+		}
+	}
+	struct parts_radiobox *box = parts_get_radiobox(parts_get(entry->number));
+	box->count = count;
+	box->members = members;
+	return true;
+}
+
+static bool activity_restore_links(struct activity *a)
+{
+	for (int i = 0; i < a->nr_parts; i++) {
+		struct activity_part *entry = &a->parts[i];
+		struct parts *p = parts_get(entry->number);
+		for (int j = 0; j < entry->children.count; j++) {
+			int child_no = activity_part_number(a, entry->children.values[j]);
+			if (!child_no)
+				return false;
+			struct parts *child = parts_get(child_no);
+			parts_set_parent(child, p);
+			parts_component_dirty(child);
+		}
+		int link_numbers[PACT_NR_LINKS];
+		for (int j = 0; j < PACT_NR_LINKS; j++) {
+			link_numbers[j] = activity_part_number(a, entry->links[j]);
+			if (entry->links[j] && !link_numbers[j])
+				return false;
+		}
+		if (link_numbers[PACT_LINK_ALPHA_CLIPPER])
+			PE_SetPartsAlphaClipperPartsNumber(entry->number,
+					link_numbers[PACT_LINK_ALPHA_CLIPPER]);
+		if (link_numbers[PACT_LINK_ON_CURSOR_SHOW])
+			PE_SetOnCursorShowLinkPartsNumber(entry->number,
+					link_numbers[PACT_LINK_ON_CURSOR_SHOW]);
+		p->checkbox_show_link = link_numbers[PACT_LINK_CHECKBOX_SHOW];
+		if (!activity_restore_radiobox(a, entry))
+			return false;
+	}
+	return true;
+}
+
+static bool activity_deserialize(struct activity *a, struct buffer *r)
+{
+	int version = buffer_read_int32(r);
+	if (version != 6 && version != 7) {
+		WARNING("Unsupported activity version %d", version);
+		return false;
+	}
+	pact_skip(r, "i");  // unknown, always 1
+	a->nr_parts = buffer_read_int32(r);
+	a->parts = xcalloc(a->nr_parts, sizeof(*a->parts));
+	for (int i = 0; i < a->nr_parts; i++) {
+		if (!pact_part(r, &a->parts[i]))
+			return false;
+	}
+	if (!activity_restore_links(a))
+		return false;
+	pact_skip_names(r);  // ClosePartsName
+	pact_intents(r, a);
+	pact_functions(r, a);
+	pact_end_keys(r, a);
+	return true;
+}
+
+static void activity_free(struct activity *a)
+{
+	for (int i = 0; i < a->nr_parts; i++) {
+		free(a->parts[i].children.values);
+		free(a->parts[i].radio_members.values);
+	}
+	for (int i = 0; i < a->nr_intents; i++)
+		free(a->intents[i].destinations.values);
+	for (int i = 0; i < a->nr_functions; i++) {
+		for (int j = 0; j < a->functions[i].nr_states; j++)
+			free(a->functions[i].states[j].pairs);
+		free(a->functions[i].states);
+	}
+	free(a->parts);
+	free(a->intents);
+	free(a->functions);
+	free(a->end_keys);
+	free(a->image);
+	free(a);
+}
+
+static struct activity *activity_read_bytes(uint8_t *bytes, size_t size)
+{
+	if (size <= 4)
+		return NULL;
+	uint32_t expected = LittleEndian_getDW(bytes, 0);
+	if (!expected)
+		return NULL;
+	uint8_t *image = xmalloc(expected);
+	if (!zlib_decompress_exact(image, expected, bytes + 4, size - 4)) {
+		free(image);
+		return NULL;
+	}
+	struct activity *a = xcalloc(1, sizeof(*a));
+	a->image = image;
+	struct buffer r;
+	buffer_init(&r, image, expected);
+	if (!activity_deserialize(a, &r)) {
+		WARNING("Failed to deserialize activity at offset %#zx", r.index);
+		activity_free(a);
+		return NULL;
+	}
+	return a;
+}
+
+static struct hash_table *activities;
+
+static struct activity *activity_get(const char *name)
+{
+	return activities ? ht_get(activities, name, NULL) : NULL;
+}
+
+// Stores the delegate index of each part in erase_number_list, not the part
+// number.
+bool PE_ReleaseActivity(struct string *name, struct page **erase_number_list)
+{
+	struct activity *a = activity_get(name->text);
+	if (!a)
+		return false;
+	int nr_parts = a->nr_parts;
+	int *indices = nr_parts ? xcalloc(nr_parts, sizeof(*indices)) : NULL;
+	for (int i = 0; i < nr_parts; i++) {
+		int number = a->parts[i].number;
+		struct parts *p = parts_try_get(number);
+		indices[i] = p ? p->delegate_index : -1;
+		if (p && p->controller_no == PARTS_CONTROLLER_SYSTEM_OVERLAY)
+			WARNING("Cannot release system part %d", number);
+		else
+			parts_release(number);
+	}
+	ht_put(activities, name->text, NULL)->value = NULL;
+	activity_free(a);
+	if (nr_parts) {
+		union vm_value dim = vm_int(nr_parts);
+		*erase_number_list = realloc_array(*erase_number_list, 1, &dim,
+				AIN_ARRAY_INT, 0, false);
+		for (int i = 0; i < nr_parts; i++)
+			(*erase_number_list)->values[i].i = indices[i];
+	}
+	free(indices);
+	return true;
+}
+
+bool PE_activity_is_exist_file(struct string *filename)
+{
+	return asset_exists_by_name(ASSET_PACT, filename->text, NULL);
+}
+
+bool PE_activity_read_file(struct string *name, struct string *filename)
+{
+	if (activity_get(name->text))
+		return false;
+	struct archive_data *data = asset_get_by_name(ASSET_PACT, filename->text, NULL);
+	if (!data)
+		return false;
+	struct activity *a = activity_read_bytes(data->data, data->size);
+	archive_free_data(data);
+	if (!a)
+		return false;
+	if (!activities)
+		activities = ht_create(32);
+	ht_put(activities, name->text, NULL)->value = a;
+	return true;
+}
+
+bool PE_activity_is_loaded(struct string *name)
+{
+	return !!activity_get(name->text);
+}
+
+int PE_activity_numof_parts(struct string *name)
+{
+	struct activity *a = activity_get(name->text);
+	return a ? a->nr_parts : 0;
+}
+
+static void set_string(struct string **dst, const char *text)
+{
+	if (*dst)
+		free_string(*dst);
+	*dst = *text ? cstr_to_string(text) : string_ref(&EMPTY_STRING);
+}
+
+bool PE_activity_get_parts(struct string *name, int index, struct string **parts_name,
+		int *number)
+{
+	struct activity *a = activity_get(name->text);
+	struct activity_part *part = a && index >= 0 && index < a->nr_parts
+		? &a->parts[index] : NULL;
+	set_string(parts_name, part ? part->name : "");
+	*number = part ? part->number : 0;
+	return !!part;
+}
+
+bool PE_activity_is_exist_parts_by_name(struct string *name, struct string *parts_name)
+{
+	struct activity *a = activity_get(name->text);
+	return a && activity_find_part_by_name(a, parts_name->text);
+}
+
+static struct activity_part *activity_find_part_by_number(struct activity *a, int number)
+{
+	for (int i = 0; i < a->nr_parts; i++) {
+		if (a->parts[i].number == number)
+			return &a->parts[i];
+	}
+	return NULL;
+}
+
+bool PE_activity_is_exist_parts_by_number(struct string *name, int number)
+{
+	struct activity *a = activity_get(name->text);
+	return a && activity_find_part_by_number(a, number);
+}
+
+int PE_activity_get_parts_number(struct string *name, struct string *parts_name)
+{
+	struct activity *a = activity_get(name->text);
+	return a ? activity_part_number(a, parts_name->text) : 0;
+}
+
+void PE_activity_get_parts_name(struct string *name, int number, struct string **parts_name)
+{
+	struct activity *a = activity_get(name->text);
+	struct activity_part *part = a ? activity_find_part_by_number(a, number) : NULL;
+	set_string(parts_name, part ? part->name : "");
+}
+
+static struct activity_intent *activity_get_intent(struct string *name,
+		struct string *parts_name)
+{
+	struct activity *a = activity_get(name->text);
+	if (!a)
+		return NULL;
+	for (int i = 0; i < a->nr_intents; i++) {
+		if (!strcmp(a->intents[i].name, parts_name->text))
+			return &a->intents[i];
+	}
+	return NULL;
+}
+
+bool PE_activity_is_exist_intent_data(struct string *name, struct string *parts_name)
+{
+	return !!activity_get_intent(name, parts_name);
+}
+
+int PE_activity_numof_intent_data_destination(struct string *name, struct string *parts_name)
+{
+	struct activity_intent *intent = activity_get_intent(name, parts_name);
+	return intent ? intent->destinations.count : 0;
+}
+
+void PE_activity_get_intent_data_destination(struct string *name, struct string *parts_name,
+		int index, struct string **destination)
+{
+	struct activity_intent *intent = activity_get_intent(name, parts_name);
+	const char *text = intent && index >= 0 && index < intent->destinations.count
+		? intent->destinations.values[index] : "";
+	set_string(destination, text);
+}
+
+int PE_activity_get_intent_data_type(struct string *name, struct string *parts_name)
+{
+	struct activity_intent *intent = activity_get_intent(name, parts_name);
+	return intent ? intent->type : 0;
+}
+
+void PE_activity_get_func(struct string *name, struct string *parts_name, int state,
+		struct string *map_id, struct string **function)
+{
+	struct activity *a = activity_get(name->text);
+	if (a) {
+		for (int i = 0; i < a->nr_functions; i++) {
+			struct activity_functions *f = &a->functions[i];
+			if (strcmp(f->name, parts_name->text))
+				continue;
+			for (int j = 0; j < f->nr_states; j++) {
+				struct activity_function_state *s = &f->states[j];
+				if (s->state != state)
+					continue;
+				for (int k = 0; k < s->nr_pairs; k++) {
+					if (!strcmp(s->pairs[k].map_id, map_id->text)) {
+						set_string(function, s->pairs[k].function);
+						return;
+					}
+				}
+			}
+		}
+	}
+	set_string(function, "");
+}
+
+int PE_activity_numof_end_key(struct string *name)
+{
+	struct activity *a = activity_get(name->text);
+	return a ? a->nr_end_keys : 0;
+}
+
+int PE_activity_get_end_key(struct string *name, int index)
+{
+	struct activity *a = activity_get(name->text);
+	if (!a || index < 0 || index >= a->nr_end_keys)
+		return 0;
+	return a->end_keys[index];
 }

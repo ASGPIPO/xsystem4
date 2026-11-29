@@ -15,6 +15,7 @@
  */
 
 #include <stdatomic.h>
+#include <math.h>
 #include <assert.h>
 
 #include <sndfile.h>
@@ -24,13 +25,16 @@
 #include "system4/archive.h"
 #include "system4/utfsjis.h"
 
-#include "asset_manager.h"
 #include "audio.h"
 #include "mixer.h"
 #include "xsystem4.h"
 
 #define clamp(min_value, max_value, value) min(max_value, max(min_value, value))
 #define muldiv(x, y, denom) ((int64_t)(x) * (int64_t)(y) / (int64_t)(denom))
+
+#ifndef M_PI
+#define M_PI (3.14159265358979323846)
+#endif
 
 /*
  * The actual mixer implementation is contained in this header.
@@ -50,12 +54,12 @@ struct fade {
 	uint_least32_t elapsed;
 	float start_volume;
 	float end_volume;
+	enum fade_curve curve;
 };
 
 struct channel {
 	// archive data
 	struct archive_data *dfile;
-	int no;
 	int mixer_no;
 
 	// audio file data
@@ -65,9 +69,6 @@ struct channel {
 
 	// stream data
 	atomic_int voice;
-	atomic_bool paused;
-	float paused_position;
-	bool stream_ended;
 	sts_mixer_stream_t stream;
 	float data[CHUNK_SIZE * 2];
 
@@ -136,7 +137,7 @@ static bool cb_seek(struct channel *ch, uint_least32_t pos)
  */
 static bool cb_loop(struct channel *ch)
 {
-	if (ch->loop_count == 1 || !cb_seek(ch, ch->loop_start)) {
+	if (!cb_seek(ch, ch->loop_start) || ch->loop_count == 1) {
 		return false;
 	}
 	if (ch->loop_count > 1) {
@@ -152,20 +153,59 @@ static bool cb_loop(struct channel *ch)
 static int cb_read_frames(struct channel *ch, float *out, sf_count_t frame_count, uint_least32_t *num_read)
 {
 	*num_read = 0;
-	while (frame_count > 0) {
-		if (ch->frame >= ch->loop_end && !cb_loop(ch))
+
+	// handle case where chunk crosses loop point (seamless)
+	// NOTE: it's assumed that the length of the loop is greater than the chunk length
+	if (ch->frame + frame_count >= ch->loop_end) {
+		// read frames up to loop_end
+		*num_read = sf_readf_float(ch->file, out, ch->loop_end - ch->frame);
+		// adjust parameters for later
+		ch->frame += *num_read;
+		out += *num_read;
+		frame_count -= *num_read;
+		// seek to loop_start
+		if (!cb_loop(ch))
 			return STS_STREAM_COMPLETE;
-		sf_count_t requested = min(frame_count, ch->loop_end - ch->frame);
-		sf_count_t n = sf_readf_float(ch->file, out, requested);
-		if (n <= 0)
+	} else if (ch->frame >= ch->loop_end) {
+		// seek to loop_start
+		if (!cb_loop(ch))
 			return STS_STREAM_COMPLETE;
-		*num_read += n;
-		ch->frame += n;
-		out += n * ch->info.channels;
-		frame_count -= n;
 	}
+
+	// read remaining data
+	sf_count_t n = sf_readf_float(ch->file, out, frame_count);
+	*num_read += n;
+	ch->frame += n;
+	out += *num_read;
+	frame_count -= *num_read;
+
+	// XXX: This *shouldn't* be necessary, but sometimes libsndfile seems to stop reading
+	//      just before the end of file (i.e. ch->frame + frame_count is < ch->info.frames,
+	//      yet sf_readf_float returns less that the requested amount of frames).
+	//      Not sure if this is a bug in xsystem4 or libsndfile
+	if (frame_count > 0) {
+		if (!cb_loop(ch))
+			return STS_STREAM_COMPLETE;
+		*num_read += sf_readf_float(ch->file, out, frame_count);
+	}
+
 	return STS_STREAM_CONTINUE;
 }
+
+static float fade_curve(enum fade_curve curve, float t)
+{
+	switch (curve) {
+	case FADE_CURVE_LOG_IN: return -logf(1.0f - t) / 7.0f;
+	case FADE_CURVE_QUAD_OUT: return 1.0f - (1.0f - t) * (1.0f - t);
+	case FADE_CURVE_EXPO_OUT: return (100.0f - powf(100.0f, 1.0f - t)) / 99.0f;
+	case FADE_CURVE_SINE_IN: return 1.0f - cosf(t * (float)M_PI / 2.0f);
+	case FADE_CURVE_SINE_IN_OUT: return (1.0f - cosf(t * (float)M_PI)) / 2.0f;
+	case FADE_CURVE_SQRT_IN: return 1.0f - sqrtf(1.0f - t);
+	case FADE_CURVE_LINEAR:
+	default: return t;
+	}
+}
+
 /*
  * Calculate the gain for a fade at a given sample.
  */
@@ -176,7 +216,7 @@ static float cb_calc_fade(struct fade *fade)
 
 	float progress = (float)fade->elapsed / (float)fade->frames;
 	float delta_v = fade->end_volume - fade->start_volume;
-	float gain = fade->start_volume + delta_v * progress;
+	float gain = fade->start_volume + delta_v * fade_curve(fade->curve, progress);
 	if (gain < 0.0) return 0.0;
 	if (gain > 1.0) return 1.0;
 	return gain;
@@ -185,13 +225,8 @@ static float cb_calc_fade(struct fade *fade)
 static int refill_stream(sts_mixer_sample_t *sample, void *data)
 {
 	struct channel *ch = data;
-	if (ch->stream_ended) {
-		ch->fade.fading = false;
-		ch->voice = -1;
-		return STS_STREAM_COMPLETE;
-	}
 	uint_least32_t frames_read;
-	memset(ch->data, 0, sizeof(ch->data));
+	memset(ch->data, 0, sizeof(float) * sample->length);
 
 	// read audio data from file
 	int r = cb_read_frames(ch, ch->data, CHUNK_SIZE, &frames_read);
@@ -233,18 +268,10 @@ static int refill_stream(sts_mixer_sample_t *sample, void *data)
 		mixers[ch->mixer_no].mixer.voices[ch->voice].gain = gain;
 	}
 
-	// A completed stream will not advance the fade in another callback.
-	if (r == STS_STREAM_COMPLETE)
-		ch->fade.fading = false;
-
-	if (r == STS_STREAM_COMPLETE && frames_read > 0) {
-		// Drain the final partial buffer before reporting completion.
-		ch->stream_ended = true;
-		sample->length = frames_read * 2;
-		return STS_STREAM_CONTINUE;
-	}
-	if (r == STS_STREAM_COMPLETE)
+	if (r == STS_STREAM_COMPLETE) {
 		ch->voice = -1;
+	}
+
 	return r;
 }
 
@@ -261,34 +288,20 @@ static int refill_mixer(sts_mixer_sample_t *sample, void *data)
 
 int channel_play(struct channel *ch)
 {
-	if (ch->paused)
-		return channel_restart(ch);
 	SDL_LockAudioDevice(audio_device);
 	if (ch->voice >= 0) {
 		SDL_UnlockAudioDevice(audio_device);
 		return 1;
 	}
 	memset(ch->data, 0, sizeof(ch->data));
-	ch->stream.sample.length = CHUNK_SIZE * 2;
-	ch->stream_ended = false;
-	if (ch->frame >= ch->loop_end)
-		cb_seek(ch, 0);
 	ch->voice = sts_mixer_play_stream(&mixers[ch->mixer_no].mixer, &ch->stream, 1.0f);
-	if (ch->voice >= 0)
-		mixers[ch->mixer_no].mixer.voices[ch->voice].position = CHUNK_SIZE;
-	bool playing = ch->voice >= 0;
 	SDL_UnlockAudioDevice(audio_device);
-	return playing;
+	return 1;
 }
 
 int channel_stop(struct channel *ch)
 {
 	SDL_LockAudioDevice(audio_device);
-	ch->fade.fading = false;
-	if (ch->paused) {
-		ch->paused = false;
-		cb_seek(ch, 0);
-	}
 	if (ch->voice < 0) {
 		SDL_UnlockAudioDevice(audio_device);
 		return 1;
@@ -305,10 +318,33 @@ int channel_is_playing(struct channel *ch)
 	return ch->voice >= 0;
 }
 
+int channel_set_mixer(struct channel *ch, int mixer_no)
+{
+	assert(ch->voice < 0);
+	if (mixer_no < 0 || mixer_no >= nr_mixers)
+		return 0;
+	ch->mixer_no = mixer_no;
+	return 1;
+}
+
+int channel_get_mixer(struct channel *ch)
+{
+	return ch->mixer_no;
+}
+
+int channel_set_volume(struct channel *ch, int volume)
+{
+	SDL_LockAudioDevice(audio_device);
+	ch->volume = clamp(0, 100, volume);
+	ch->fade.fading = false;
+	SDL_UnlockAudioDevice(audio_device);
+	return 1;
+}
+
 int channel_set_loop_count(struct channel *ch, int count)
 {
 	SDL_LockAudioDevice(audio_device);
-	ch->loop_count = count;
+	ch->loop_count = max(0, count);
 	SDL_UnlockAudioDevice(audio_device);
 	return 1;
 }
@@ -321,7 +357,7 @@ int channel_get_loop_count(struct channel *ch)
 int channel_set_loop_start_pos(struct channel *ch, int pos)
 {
 	SDL_LockAudioDevice(audio_device);
-	ch->loop_start = pos;
+	ch->loop_start = clamp(0, ch->info.frames, pos);
 	SDL_UnlockAudioDevice(audio_device);
 	return 1;
 }
@@ -329,41 +365,47 @@ int channel_set_loop_start_pos(struct channel *ch, int pos)
 int channel_set_loop_end_pos(struct channel *ch, int pos)
 {
 	SDL_LockAudioDevice(audio_device);
-	ch->loop_end = pos;
+	ch->loop_end = clamp(0, ch->info.frames, pos);
 	SDL_UnlockAudioDevice(audio_device);
 	return 1;
 }
 
-int channel_fade(struct channel *ch, int time, int volume, bool stop)
+static void channel_interrupt_fade(struct channel *ch)
 {
+	SDL_LockAudioDevice(audio_device);
+	bool stop = ch->fade.fading && ch->fade.stop;
+	ch->fade.fading = false;
+	SDL_UnlockAudioDevice(audio_device);
+	if (stop)
+		channel_stop(ch);
+}
+
+int channel_fade(struct channel *ch, int time, int volume, bool stop, enum fade_curve curve)
+{
+	channel_interrupt_fade(ch);
 	if (!time && stop)
 		return channel_stop(ch);
 
+	// XXX: Fade with time=0 is used to set volume. This needs to
+	//      take effect immediately, not via the audio callback
+	//      because the stream isn't necessarily playing yet.
+	//      E.g. the below call sequence should fade from 0 -> 33:
+	//
+	//          SACT2.Music_Fade(ch, 0, 0, 0);
+	//          SACT2.Music_Fade(ch, 33, 4000, 0);
+	//          SACT2.Music_Play(ch);
+	if (!time)
+		return channel_set_volume(ch, volume);
+
 	SDL_LockAudioDevice(audio_device);
-	if (!time || (stop && ch->voice < 0)) {
-		// XXX: Fade with time=0 is used to set volume. This needs to
-		//      take effect immediately, not via the audio callback
-		//      because the stream isn't necessarily playing yet.
-		//      E.g. the below call sequence should fade from 0 -> 33:
-		//
-		//          SACT2.Music_Fade(ch, 0, 0, 0);
-		//          SACT2.Music_Fade(ch, 33, 4000, 0);
-		//          SACT2.Music_Play(ch);
-		ch->fade.fading = false;
-		ch->volume = max(0, min(100, volume));
-		if (stop && ch->paused) {
-			ch->paused = false;
-			cb_seek(ch, 0);
-		}
-	} else {
-		ch->fade.fading = true;
-		ch->fade.stop = stop;
-		ch->fade.start_pos = ch->frame;
-		ch->fade.start_volume = (float)ch->volume / 100.0;
-		ch->fade.frames = muldiv(time, ch->info.samplerate, 1000);
-		ch->fade.elapsed = 0;
-		ch->fade.end_volume = clamp(0.0f, 1.0f, (float)volume / 100.0f);
-	}
+	ch->fade.fading = true;
+	ch->fade.stop = stop;
+	ch->fade.start_pos = ch->frame;
+	ch->fade.start_volume = (float)ch->volume / 100.0;
+	ch->fade.frames = muldiv(time, ch->info.samplerate, 1000);
+	ch->fade.elapsed = 0;
+	ch->fade.end_volume = clamp(0.0f, 1.0f, (float)volume / 100.0f);
+	ch->fade.curve = curve;
 	SDL_UnlockAudioDevice(audio_device);
 	return 1;
 }
@@ -383,41 +425,25 @@ int channel_is_fading(struct channel *ch)
 	return ch->fade.fading;
 }
 
-int channel_pause(struct channel *ch)
+int channel_pause(possibly_unused struct channel *ch)
 {
-	SDL_LockAudioDevice(audio_device);
-	if (ch->voice >= 0) {
-		ch->paused_position = mixers[ch->mixer_no].mixer.voices[ch->voice].position;
-		sts_mixer_stop_voice(&mixers[ch->mixer_no].mixer, ch->voice);
-		ch->voice = -1;
-		ch->paused = true;
-	}
-	bool paused = ch->paused;
-	SDL_UnlockAudioDevice(audio_device);
-	return paused;
+	// NOTE: not implemented in Sengoku Rance's SACT2.dll
+	WARNING("channel_pause not implemented");
+	return 0;
 }
 
-int channel_restart(struct channel *ch)
+int channel_restart(possibly_unused struct channel *ch)
 {
-	SDL_LockAudioDevice(audio_device);
-	if (!ch->paused) {
-		SDL_UnlockAudioDevice(audio_device);
-		return 0;
-	}
-	int voice = sts_mixer_play_stream(&mixers[ch->mixer_no].mixer, &ch->stream, ch->volume / 100.0f);
-	if (voice >= 0) {
-		mixers[ch->mixer_no].mixer.voices[voice].position = ch->paused_position;
-		ch->voice = voice;
-		ch->paused = false;
-	}
-	SDL_UnlockAudioDevice(audio_device);
-	return voice >= 0;
+	// NOTE: not implemented in Sengoku Rance's SACT2.dll
+	WARNING("channel_restart not implemented");
+	return 0;
 }
 
-int channel_is_paused(struct channel *ch)
+int channel_is_paused(possibly_unused struct channel *ch)
 {
-	return ch->paused;
+	return 0;
 }
+
 int channel_get_pos(struct channel *ch)
 {
 	return muldiv(ch->frame, 1000, ch->info.samplerate);
@@ -444,13 +470,6 @@ int channel_seek(struct channel *ch, int pos)
 	// NOTE: SACT2.Music_Seek doesn't seem to do anything in Sengoku Rance...
 	SDL_LockAudioDevice(audio_device);
 	int r = cb_seek(ch, muldiv(pos, ch->info.samplerate, 1000));
-	if (r) {
-		ch->stream_ended = false;
-		ch->stream.sample.length = CHUNK_SIZE * 2;
-		ch->paused_position = CHUNK_SIZE;
-		if (ch->voice >= 0)
-			mixers[ch->mixer_no].mixer.voices[ch->voice].position = CHUNK_SIZE;
-	}
 	SDL_UnlockAudioDevice(audio_device);
 	return r;
 }
@@ -469,14 +488,6 @@ int channel_get_volume(struct channel *ch)
 int channel_get_time_length(struct channel *ch)
 {
 	return muldiv(ch->info.frames, 1000, ch->info.samplerate);
-}
-
-int channel_set_group(struct channel *ch, int group)
-{
-	if (group < 0 || group >= nr_mixers || ch->voice >= 0 || ch->paused)
-		return 0;
-	ch->mixer_no = group;
-	return 1;
 }
 
 int channel_get_data_no(struct channel *ch)
@@ -536,24 +547,6 @@ static SF_VIRTUAL_IO channel_vio = {
 	.tell = channel_vio_tell
 };
 
-struct channel *channel_open(enum asset_type type, int no)
-{
-	// get file from archive
-	struct archive_data *dfile = asset_get(type, no);
-	if (!dfile) {
-		WARNING("Failed to load %s %d", type == ASSET_SOUND ? "WAV" : "BGM", no);
-		return NULL;
-	}
-
-	struct channel *ch = channel_open_archive_data(dfile, type, no);
-	if (!ch) {
-		WARNING("Failed to open %s %d", type == ASSET_SOUND ? "WAV" : "BGM", no);
-		return NULL;
-	}
-
-	return ch;
-}
-
 static bool init_channel(struct channel *ch)
 {
 	if (sf_error(ch->file) != SF_ERR_NO_ERROR) {
@@ -580,12 +573,10 @@ static bool init_channel(struct channel *ch)
 	ch->loop_count = 1;
 	ch->mixer_no = 0;
 
-	ch->no = -1;
 	return true;
 }
 
-struct channel *channel_open_archive_data(struct archive_data *dfile,
-					  enum asset_type type, int metadata_no)
+struct channel *channel_open_archive_data(struct archive_data *dfile)
 {
 	struct channel *ch = xcalloc(1, sizeof(struct channel));
 	ch->dfile = dfile;
@@ -599,24 +590,6 @@ struct channel *channel_open_archive_data(struct archive_data *dfile,
 			sf_close(ch->file);
 		free(ch);
 		return NULL;
-	}
-	if (metadata_no >= 0) {
-		if (type == ASSET_SOUND) {
-			struct wai *wai = wai_get(metadata_no);
-			ch->mixer_no = wai ? wai->channel : 1;
-		} else if (type == ASSET_BGM) {
-			struct bgi *bgi = bgi_get(metadata_no);
-			if (bgi) {
-				ch->volume = clamp(0, 100, bgi->volume);
-				ch->loop_start = clamp(0, ch->info.frames, bgi->loop_start);
-				ch->loop_end = clamp(0, ch->info.frames, bgi->loop_end);
-				ch->loop_count = max(0, bgi->loop_count);
-				ch->mixer_no = clamp(0, nr_mixers, bgi->channel);
-			} else {
-				ch->loop_count = 0;
-			}
-		}
-		ch->no = metadata_no;
 	}
 	return ch;
 }
@@ -655,9 +628,6 @@ void channel_close(struct channel *ch)
 
 void mixer_init(void)
 {
-	if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
-		ERROR("SDL audio initialization failed: %s", SDL_GetError());
-
 	// initialize mixer naming
 	if (!config.mixer_nr_channels) {
 		nr_mixers = 3;
@@ -722,12 +692,6 @@ void mixer_init(void)
 		mixers[i].voice = sts_mixer_play_stream(&mixers[i].parent->mixer, &mixers[i].stream, 1.0f);
 	}
 
-	// read audio metadata
-	if (config.bgi_path)
-		bgi_read(config.bgi_path);
-	if (config.wai_path)
-		wai_load(config.wai_path);
-
 	// initialize SDL audio
 	SDL_AudioSpec have;
 	SDL_AudioSpec want = {
@@ -738,8 +702,6 @@ void mixer_init(void)
 		.callback = audio_callback,
 	};
 	audio_device = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-	if (!audio_device)
-		ERROR("SDL audio device open failed: %s", SDL_GetError());
 	SDL_PauseAudioDevice(audio_device, 0);
 }
 
@@ -775,6 +737,23 @@ int mixer_get_volume(int n, int *volume)
 	*volume = clamp(0, 100, (int)(mixers[n].mixer.gain * 100));
 	SDL_UnlockAudioDevice(audio_device);
 	return 1;
+}
+
+float mixer_get_effective_volume(int n)
+{
+	if (n < 0 || n >= nr_mixers)
+		return 0.0f;
+	SDL_LockAudioDevice(audio_device);
+	float volume = 1.0f;
+	for (struct mixer *m = &mixers[n]; m; m = m->parent) {
+		if (m->muted) {
+			volume = 0.0f;
+			break;
+		}
+		volume *= m->mixer.gain;
+	}
+	SDL_UnlockAudioDevice(audio_device);
+	return volume;
 }
 
 int mixer_set_volume(int n, int volume)

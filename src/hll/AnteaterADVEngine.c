@@ -66,8 +66,9 @@ static void free_log(struct adv_log *log)
 	free(log->lines);
 	free(log->voices);
 	if (log->voice_names) {
-		for (unsigned i = 0; i < log->nr_voices; i++)
+		for (unsigned i = 0; i < log->nr_voices; i++) {
 			free_string(log->voice_names[i]);
+		}
 		free(log->voice_names);
 	}
 	log->nr_lines = 0;
@@ -256,7 +257,7 @@ bool ADVLogList_Save(struct page **iarray)
 	return true;
 }
 
-static bool load_log(struct page **data, bool old_numeric_voices)
+bool ADVLogList_Load(struct page **data)
 {
 	if (!(*data))
 		return false;
@@ -273,14 +274,13 @@ static bool load_log(struct page **data, bool old_numeric_voices)
 		goto error;
 	}
 
+	// XXX: For whatever reason this function always creates a blank page 0,
+	//      and then loads the input pages after that. So a consecutive save
+	//      and load will increase all page numbers by 1.
 	ensure_log();
 
-	// Load the saved pages starting at page 0. A leading blank page (as the
-	// real DLL creates) would be saved back as an extra empty page on every
-	// save/load round trip, accumulating phantom empty pages in the backlog.
-	for (int i = 0; i < nr_pages; i++) {
-		if (i)
-			ADVLogList_AddNewPage();
+	for (int i = 1; i < nr_pages + 1; i++) {
+		ADVLogList_AddNewPage();
 		struct adv_log *log = current_log();
 		int nr_lines = iarray_read(&r);
 		if (nr_lines <= 0 || nr_lines > 10000) {
@@ -301,39 +301,25 @@ static bool load_log(struct page **data, bool old_numeric_voices)
 			goto error;
 		}
 
-		if (old_numeric_voices) {
-			// Old local builds saved unusable integer IDs for named voices.
-			for (int i = 0; i < nr_voices; i++)
-				iarray_read(&r);
-			nr_voices = 0;
-		} else if (voice_by_name) {
+		if (voice_by_name) {
 			log->voice_names = xcalloc(nr_voices, sizeof(struct string*));
-			for (int i = 0; i < nr_voices; i++)
+			for (int i = 0; i < nr_voices; i++) {
 				log->voice_names[i] = iarray_read_string(&r);
+			}
 		} else {
 			log->voices = xcalloc(nr_voices, sizeof(int));
-			for (int i = 0; i < nr_voices; i++)
+			for (int i = 0; i < nr_voices; i++) {
 				log->voices[i] = iarray_read(&r);
+			}
 		}
 		log->nr_voices = nr_voices;
 	}
 
-	if (iarray_read(&r) != 1 || r.error || (old_numeric_voices && !iarray_end(&r)))
+	if (iarray_read(&r) != 1 || r.error)
 		goto error;
 	return true;
 error:
 	ADVLogList_Clear();
-	return false;
-}
-
-bool ADVLogList_Load(struct page **data)
-{
-	if (load_log(data, false))
-		return true;
-	if (voice_by_name && load_log(data, true)) {
-		WARNING("Discarding historical numeric voice IDs from named-voice log");
-		return true;
-	}
 	return false;
 }
 
@@ -518,7 +504,8 @@ static void AnteaterADVEngine_ADVLogList_AddText_with_window(struct string **tex
 	ADVLogList_AddText(text);
 }
 
-static void AnteaterADVEngine_ADVLogList_AddText_value_with_window(struct string *text, possibly_unused int window_no)
+// Signature changes in Evenicle.
+static void AnteaterADVEngine_ADVLogList_AddText_by_value(struct string *text, int window_no)
 {
 	ADVLogList_AddText(&text);
 }
@@ -536,6 +523,7 @@ static void AnteaterADVEngine_ADVLogList_GetADVLogVoice_by_name(int log_no, int 
 	struct adv_log *log = log_entry(log_no);
 	if (voice_no < 0 || (unsigned)voice_no >= log->nr_voices)
 		VM_ERROR("Invalid voice number: %d", voice_no);
+
 	if (*voice)
 		free_string(*voice);
 	*voice = string_ref(log->voice_names[voice_no]);
@@ -580,12 +568,12 @@ static void AnteaterADVEngine_PreLink(void)
 
 	fun = get_fun(libno, "ADVLogList_AddText");
 	if (fun && fun->nr_arguments == 2) {
-		if (fun->arguments[0].type.data == AIN_STRING) {
-			static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_AddText", AnteaterADVEngine_ADVLogList_AddText_value_with_window);
-		} else if (fun->arguments[0].type.data == AIN_REF_STRING) {
-			static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_AddText", AnteaterADVEngine_ADVLogList_AddText_with_window);
-		}
+		static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_AddText",
+			fun->arguments[0].type.data == AIN_STRING
+			? (void*)AnteaterADVEngine_ADVLogList_AddText_by_value
+			: (void*)AnteaterADVEngine_ADVLogList_AddText_with_window);
 	}
+
 	fun = get_fun(libno, "ADVLogList_AddVoice");
 	if (fun && fun->nr_arguments == 1 && fun->arguments[0].type.data == AIN_STRING) {
 		static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_AddVoice",
@@ -598,5 +586,4 @@ static void AnteaterADVEngine_PreLink(void)
 		static_library_replace(&lib_AnteaterADVEngine, "ADVLogList_GetADVLogVoice",
 			AnteaterADVEngine_ADVLogList_GetADVLogVoice_by_name);
 	}
-
 }

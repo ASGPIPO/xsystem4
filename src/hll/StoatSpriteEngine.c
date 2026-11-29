@@ -28,7 +28,6 @@
 #include "iarray.h"
 #include "audio.h"
 #include "input.h"
-#include "governor.h"
 #include "queue.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
@@ -96,7 +95,7 @@ struct text_style text_sprite_ts = {
 
 static int extract_sjis_char(char *src, char *dst)
 {
-	if (sjis_char_size(src) == 2) {
+	if (SJIS_2BYTE(*src)) {
 		dst[0] = src[0];
 		dst[1] = src[1];
 		dst[2] = '\0';
@@ -888,7 +887,6 @@ static bool config_over_frame_rate_sleep = true;
 void StoatSpriteEngine_SYSTEM_SetConfigOverFrameRateSleep(bool on)
 {
 	config_over_frame_rate_sleep = !!on;
-	governor_set_over_frame_rate_sleep(config_over_frame_rate_sleep);
 }
 
 bool StoatSpriteEngine_SYSTEM_GetConfigOverFrameRateSleep(void)
@@ -901,7 +899,6 @@ static bool config_sleep_by_inactive_window = false;
 void StoatSpriteEngine_SYSTEM_SetConfigSleepByInactiveWindow(bool on)
 {
 	config_sleep_by_inactive_window = !!on;
-	governor_set_sleep_by_inactive(config_sleep_by_inactive_window);
 }
 
 bool StoatSpriteEngine_SYSTEM_GetConfigSleepByInactiveWindow(void)

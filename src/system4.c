@@ -66,6 +66,7 @@ struct config config = {
 	.echo = false,
 	.text_x_scale = 1.0,
 	.manual_text_x_scale = false,
+	.proportional_text = false,
 	.save_format = SAVE_FORMAT_RSM,
 	.msgskip_delay = 0,
 
@@ -76,7 +77,7 @@ struct config config = {
 	.font_paths = { NULL, NULL },
 };
 
-// SaveFolder from the game ini. It is converted to a path in config.save_dir
+// SaveFolder from System40.ini. It is converted to a path in config.save_dir
 // only after .xsys4rc files are read, since they may change the encoding.
 static char *ini_save_folder = NULL;
 
@@ -239,6 +240,8 @@ static void read_user_config_file(const char *path, const char *basedir)
 				config.manual_text_x_scale = true;
 				config.text_x_scale = f;
 			}
+		} else if (!strcmp(ini[i].name->text, "font-proportional")) {
+			config.proportional_text = ini_boolean(&ini[i]);
 		} else if (!strcmp(ini[i].name->text, "msgskip-delay")) {
 			config.msgskip_delay = ini_integer(&ini[i]);
 			if (config.msgskip_delay < 0) {
@@ -424,10 +427,11 @@ static void usage(void)
 	puts("    -a, --audit          Audit AIN file for xsystem4 compatibility");
 	puts("    -e, --echo-message   Echo in-game messages to standard output");
 	puts("        --encoding       Specify the game's character encoding. sjis (default) or gbk");
-	puts("        --font-mincho    Specify the path to the mincho font to use");
-	puts("        --font-gothic    Specify the path to the gothic font to use");
+	puts("        --font-mincho    Specify the path to the mincho font to use (path[:index] for .ttc)");
+	puts("        --font-gothic    Specify the path to the gothic font to use (path[:index] for .ttc)");
 	puts("        --font-fnl       Specify the path to a .fnl font library to use");
 	puts("        --font-x-scale   Specify the x scale for text rendering (1.0 = default scale)");
+	puts("        --font-proportional  Use the font's own glyph widths instead of fixed-width spacing");
 	puts("    -j, --joypad         Enable joypad");
 	puts("        --msgskip-delay  Specify the delay in ms to add when skipping messages with CTRL");
 	puts("        --save-folder    Override save folder location");
@@ -460,6 +464,7 @@ enum {
 	LOPT_FONT_GOTHIC,
 	LOPT_FONT_FNL,
 	LOPT_FONT_X_SCALE,
+	LOPT_FONT_PROPORTIONAL,
 	LOPT_JOYPAD,
 	LOPT_MSGSKIP_DELAY,
 	LOPT_SAVE_FOLDER,
@@ -504,6 +509,7 @@ int main(int argc, char *argv[])
 			{ "font-gothic",   required_argument, 0, LOPT_FONT_GOTHIC },
 			{ "font-fnl",      required_argument, 0, LOPT_FONT_FNL },
 			{ "font-x-scale",  required_argument, 0, LOPT_FONT_X_SCALE },
+			{ "font-proportional", no_argument,   0, LOPT_FONT_PROPORTIONAL },
 			{ "joypad",        optional_argument, 0, LOPT_JOYPAD },
 			{ "msgskip-delay", required_argument, 0, LOPT_MSGSKIP_DELAY },
 			{ "save-folder",   required_argument, 0, LOPT_SAVE_FOLDER },
@@ -558,6 +564,9 @@ int main(int argc, char *argv[])
 				config.manual_text_x_scale = false;
 				config.text_x_scale = 1.0;
 			}
+			break;
+		case LOPT_FONT_PROPORTIONAL:
+			config.proportional_text = true;
 			break;
 		case 'j':
 		case LOPT_JOYPAD:
@@ -620,10 +629,16 @@ int main(int argc, char *argv[])
 	} else {
 		usage_error("Can't initialize game with argument '%s'", argv[0]);
 	}
+	ainfile = gamedir_path_icase(config.ain_filename);
+	if (!ainfile)
+		ERROR("AIN file not found: %s", display_sjis0(config.ain_filename));
+
 	read_user_config();
 
 	// NOTE: some command line options are handled here so that they
 	//       will override settings from .xsys4rc files
+	if (encoding && !set_encoding(encoding))
+		WARNING("Invalid value for --encoding option: \"%s\"", encoding);
 	if (font_mincho)
 		config.font_paths[FONT_MINCHO] = font_mincho;
 	if (font_gothic)
@@ -642,14 +657,9 @@ int main(int argc, char *argv[])
 		free(config.save_dir);
 		config.save_dir = strdup(savedir);
 	}
-	if (encoding && !set_encoding(encoding))
-		WARNING("Invalid value for --encoding option: \"%s\"", encoding);
 	if (!config.save_dir)
 		config.save_dir = get_save_path(ini_save_folder);
 	free(ini_save_folder);
-	ainfile = gamedir_path_icase(config.ain_filename);
-	if (!ainfile)
-		ERROR("AIN file not found: %s", display_sjis0(config.ain_filename));
 
 	if (!(ain = ain_open(ainfile, &err))) {
 		ERROR("%s", ain_strerror(err));

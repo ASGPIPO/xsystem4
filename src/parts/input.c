@@ -23,6 +23,9 @@
 #include "xsystem4.h"
 #include "parts_internal.h"
 
+// Evenicle's PartsEngine plays all parts sounds through this SE ID.
+#define PARTS_SE_ID 3
+
 // true between calls to BeginClick and EndClick
 bool parts_began_click = false;
 
@@ -34,8 +37,6 @@ static bool prev_clicking = false;
 static int clicked_parts = 0;
 // the current (partially) clicked parts number
 static int click_down_parts = 0;
-// sound played when an active click does not hit a part
-static int click_miss_sound = -1;
 
 // drag state
 static struct parts *drag_parts = NULL;
@@ -46,16 +47,16 @@ static struct parts *drop_target = NULL;
 
 static bool parts_hittest(struct parts *parts, int state, Point pos)
 {
-	Rectangle hitbox = parts->states[state].common.hitbox;
-	hitbox.x += parts->global.pos.x - parts->local.pos.x;
-	hitbox.y += parts->global.pos.y - parts->local.pos.y;
+	Rectangle hitbox = parts->sprites[state].common.hitbox;
+	if (parts->parent) {
+		hitbox.x += parts->parent->global.pos.x;
+		hitbox.y += parts->parent->global.pos.y;
+	}
 	return SDL_PointInRect(&pos, &hitbox);
 }
 
 static void drag_state_reset(void)
 {
-	if (drag_parts && drag_parts->hscrollbar)
-		drag_parts->hscrollbar->dragging = false;
 	drag_parts = NULL;
 	is_dragging = false;
 	drop_target = NULL;
@@ -69,14 +70,19 @@ void parts_input_reset_drag(struct parts *parts)
 		drop_target = NULL;
 }
 
+static void play_parts_sound(int sound_no, struct string *sound_name)
+{
+	audio_play_sound(sound_no);
+	if (sound_name && sound_name->size > 0)
+		audio_se_play(PARTS_SE_ID, sound_name);
+}
+
 static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clicking,
 		int passed_time, bool *hover_consumed, bool *click_consumed)
 {
-	if (parts->is_back_scene || !parts->global.show
-			|| (parts->states[0].type == PARTS_LAYOUT_BOX && !parts->clickable))
-		return;
 	// Always use DEFAULT state hitbox regardless of the current display state.
-	bool is_hovered = parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)
+	bool is_hovered = parts_is_visible(parts)
+		&& parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)
 		&& !*hover_consumed;
 
 	bool was_hovered = parts->is_hovered;
@@ -89,14 +95,16 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 	if (parts->linked_from >= 0 && is_hovered != was_hovered) {
 		parts_dirty(parts_get(parts->linked_from));
 	}
+	if (parts_is_scrollbar(parts)) {
+		bool trigger = parts_began_click && cur_clicking && !prev_clicking && !*click_consumed;
+		parts_scrollbar_mouse(parts, cur_pos, cur_clicking, trigger, is_hovered, passed_time);
+		if (trigger && is_hovered)
+			*click_consumed = true;
+		return;
+	}
 
 	if (!parts_began_click)
 		return;
-
-	parts_vscrollbar_mouse(parts, cur_pos, cur_clicking, prev_clicking,
-			is_hovered, !*click_consumed);
-	parts_hscrollbar_mouse(parts, cur_pos, cur_clicking, prev_clicking,
-			is_hovered, !*click_consumed);
 
 	if (is_hovered && !was_hovered) {
 		parts_msg_push(parts, PARTS_MSG_MOUSE_ENTER, "ii", cur_pos.x, cur_pos.y);
@@ -123,10 +131,10 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		return;
 	}
 
-	bool click_eligible = parts->clickable || !parts->pass_cursor;
+	bool click_eligible = parts_is_button(parts) || parts->clickable || !parts->pass_cursor;
 	if (!click_eligible || *click_consumed) {
 		if (!was_hovered)
-			audio_play_sound(parts->on_cursor_sound);
+			play_parts_sound(parts->on_cursor_sound, parts->sound_names[PARTS_STATE_HOVERED]);
 		parts_set_state(parts, PARTS_STATE_HOVERED);
 		return;
 	}
@@ -142,7 +150,6 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 
 		// KEY_TRIGGER message fires on press transition
 		parts_msg_push(parts, PARTS_MSG_KEY_TRIGGER, "i", VK_LBUTTON);
-		parts_msg_push(parts, PARTS_MSG_KEY_PRESS, "i", VK_LBUTTON);
 	}
 
 	// KEY_DOWN message fires every frame while held (not first frame)
@@ -154,22 +161,28 @@ static void parts_update_mouse(struct parts *parts, Point cur_pos, bool cur_clic
 		parts_set_state(parts, PARTS_STATE_CLICKED);
 	} else {
 		if (!was_hovered) {
-			audio_play_sound(parts->on_cursor_sound);
+			play_parts_sound(parts->on_cursor_sound, parts->sound_names[PARTS_STATE_HOVERED]);
 		}
 		parts_set_state(parts, PARTS_STATE_HOVERED);
 	}
 
 	// click event: only if the click down event had same parts number
-	if (parts->clickable && prev_clicking && !cur_clicking
+	if ((parts_is_button(parts) || parts->clickable) && prev_clicking && !cur_clicking
 			&& click_down_parts == parts->no) {
-		audio_play_sound(parts->on_click_sound);
-		clicked_parts = parts->no;
-		parts_checkbox_toggle(parts);
+		play_parts_sound(parts->on_click_sound, parts->sound_names[PARTS_STATE_CLICKED]);
+		// Button widgets do not publish their click numbers through GetClickNumber.
+		if (!parts_is_button(parts))
+			clicked_parts = parts->no;
 
-		parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
-				"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
+		if (parts->type != PARTS_TYPE_BUTTON || parts->widget.button->enabled)
+			parts_msg_push(parts, PARTS_MSG_MOUSE_CLICK,
+					"iii", cur_pos.x, cur_pos.y, VK_LBUTTON);
 		parts_msg_push(parts, PARTS_MSG_KEY_UP, "i", VK_LBUTTON);
 	}
+	// A checkbox toggles on left-button release while hovered.
+	if (parts->type == PARTS_TYPE_CHECKBOX && prev_clicking && !cur_clicking
+			&& click_down_parts == parts->no)
+		parts_checkbox_click(parts, cur_pos);
 }
 
 void PE_UpdateInputState(int passed_time)
@@ -209,8 +222,7 @@ void PE_UpdateInputState(int passed_time)
 		if (cursor_moved && is_dragging) {
 			struct parts *new_drop = NULL;
 			PARTS_LIST_FOREACH_REVERSE(parts) {
-				if (parts->is_back_scene || parts == drag_parts || !parts->global.show
-						|| (parts->states[0].type == PARTS_LAYOUT_BOX && !parts->clickable))
+				if (parts == drag_parts)
 					continue;
 				if (parts_hittest(parts, PARTS_STATE_DEFAULT, cur_pos)) {
 					new_drop = parts;
@@ -247,8 +259,9 @@ void PE_UpdateInputState(int passed_time)
 		}
 		drag_state_reset();
 
-		if (parts_began_click && !click_down_parts && click_miss_sound >= 0)
-			audio_play_sound(click_miss_sound);
+		if (!click_down_parts) {
+			// TODO: play misclick sound
+		}
 		click_down_parts = 0;
 	}
 
@@ -323,30 +336,26 @@ bool PE_SetPartsClickSoundNumber(int parts_no, int sound_no)
 	return true;
 }
 
-bool PE_SetClickMissSoundNumber(int sound_no)
+void PE_SetPartsSoundName(int parts_no, struct string *sound_name, int state)
 {
-	if (sound_no != -1 && (sound_no <= 0 || !asset_exists(ASSET_SOUND, sound_no))) {
-		WARNING("Invalid sound number: %d", sound_no);
-		return false;
-	}
-	click_miss_sound = sound_no;
+	if (!parts_state_valid(--state))
+		return;
+	struct parts *parts = parts_get(parts_no);
+	if (parts->sound_names[state])
+		free_string(parts->sound_names[state]);
+	parts->sound_names[state] = string_ref(sound_name);
+}
+
+bool PE_SetClickMissSoundNumber(possibly_unused int sound_no)
+{
+	UNIMPLEMENTED("(%d)", sound_no);
 	return true;
 }
 
-void PE_SetClickMissSoundName(struct string *name)
+void PE_SetClickMissSoundName(struct string *sound_name)
 {
-	if (!name)
-		return;
-	if (!name->size) {
-		PE_SetClickMissSoundNumber(-1);
-		return;
-	}
-	int number;
-	if (!asset_exists_by_name(ASSET_SOUND, name->text, &number)) {
-		WARNING("Invalid click miss sound name");
-		return;
-	}
-	PE_SetClickMissSoundNumber(number);
+	if (sound_name->size > 0)
+		UNIMPLEMENTED("(%s)", display_sjis0(sound_name->text));
 }
 
 void PE_BeginInput(void)
@@ -357,6 +366,10 @@ void PE_BeginInput(void)
 void PE_EndInput(void)
 {
 	parts_began_click = false;
+	struct parts *parts;
+	PARTS_LIST_FOREACH(parts) {
+		parts_widget_end_input(parts);
+	}
 	clicked_parts = 0;
 	drag_state_reset();
 }
@@ -382,27 +395,4 @@ bool PE_IsCursorIn(int parts_no, int mouse_x, int mouse_y, int state)
 
 	Point mouse_pos = { mouse_x, mouse_y };
 	return parts_hittest(parts, state, mouse_pos);
-}
-
-void PE_SetFocus(int parts_no)
-{
-	struct parts *target = parts_try_get(parts_no);
-	if (!target || target->is_focused)
-		return;
-
-	struct parts *parts;
-	PARTS_LIST_FOREACH(parts) {
-		if (parts->controller_no == target->controller_no && parts->is_focused) {
-			parts->is_focused = false;
-			parts_msg_push(parts, PARTS_MSG_LOST_FOCUS, "");
-		}
-	}
-	target->is_focused = true;
-	parts_msg_push(target, PARTS_MSG_FOCUS, "");
-}
-
-bool PE_IsFocus(int parts_no)
-{
-	struct parts *parts = parts_try_get(parts_no);
-	return parts && parts->is_focused;
 }

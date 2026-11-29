@@ -27,22 +27,6 @@ static int PlayMovie_Init(void)
 	return 1;
 }
 
-#ifdef RANCE03_SKIP_MOVIES
-// Preview builds do not ship the MPEG assets.  Rance7 calls this HLL directly,
-// so report a completed movie instead of entering an unbounded IsPlay loop.
-static int PlayMovie_Load(possibly_unused struct string *filename)
-{
-	if (mc)
-		movie_free(mc);
-	mc = NULL;
-	return 1;
-}
-
-static int PlayMovie_Play(void)
-{
-	return 1;
-}
-#else
 static int PlayMovie_Load(struct string *filename)
 {
 	if (mc)
@@ -57,7 +41,6 @@ static int PlayMovie_Play(void)
 		return false;
 	return movie_play(mc);
 }
-#endif
 
 HLL_WARN_UNIMPLEMENTED(, void, PlayMovie, Stop, void);
 
@@ -71,12 +54,6 @@ HLL_WARN_UNIMPLEMENTED(, void, PlayMovie, Stop, void);
 //   }
 //
 // SACT.Update is not called inside the loop, so we do rendering in IsPlay().
-#ifdef RANCE03_SKIP_MOVIES
-static int PlayMovie_IsPlay(void)
-{
-	return false;
-}
-#else
 static int PlayMovie_IsPlay(void)
 {
 	if (!mc)
@@ -85,7 +62,6 @@ static int PlayMovie_IsPlay(void)
 		return false;
 	return !movie_is_end(mc);
 }
-#endif
 
 static void PlayMovie_Release(void)
 {

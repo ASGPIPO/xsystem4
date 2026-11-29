@@ -15,7 +15,6 @@
  */
 
 #include <assert.h>
-#include <limits.h>
 
 #include "system4.h"
 #include "system4/cg.h"
@@ -24,7 +23,6 @@
 
 #include "asset_manager.h"
 #include "audio.h"
-#include "input.h"
 #include "vm/page.h"
 #include "xsystem4.h"
 #include "sact.h"
@@ -61,16 +59,16 @@ static void parts_init(struct parts *parts)
 	parts->sp.z = 1;
 	parts->sp.has_pixel = true;
 	parts->sp.has_alpha = true;
-	parts->sp.render = parts_sprite_render;
-	parts->sp.to_json = parts_sprite_to_json;
+	parts->sp.render = parts_sp_render;
+	parts->sp.to_json = parts_sp_to_json;
+	parts->type = PARTS_TYPE_SPRITE;
 	parts->local = PARTS_PARAMS_INITIALIZER(1);
 	parts->global = PARTS_PARAMS_INITIALIZER(1);
 	parts->delegate_index = -1;
 	parts->want_save = true;
-	parts->want_save_back_scene = true;
 	parts->on_cursor_sound = -1;
 	parts->on_click_sound = -1;
-	parts->origin_mode = 1;
+	parts->origin_mode = PARTS_ALIGN_TOP_LEFT;
 	parts->pending_parent = -1;
 	parts->linked_to = -1;
 	parts->linked_from = -1;
@@ -99,20 +97,16 @@ static void dirty_list_remove(struct parts *parts)
 		TAILQ_REMOVE(&dirty_list, parts, dirty_list_entry);
 }
 
-static int parts_get_sprite_z(struct parts *parts)
+static int parts_get_sp_z(struct parts *parts)
 {
-	if (parts->is_back_scene)
-		return INT_MIN;
 	if (!parts_multi_controller)
 		return parts->global.z;
 	// The system overlay controller sorts above any in-stack controller.
 	return parts->controller_no;
 }
 
-static int parts_get_sprite_z2(struct parts *parts)
+static int parts_get_sp_z2(struct parts *parts)
 {
-	if (parts->is_back_scene)
-		return parts->back_scene_order;
 	if (!parts_multi_controller)
 		return 0;
 	return parts->global.z;
@@ -120,14 +114,14 @@ static int parts_get_sprite_z2(struct parts *parts)
 
 static void parts_list_insert(struct parts *parts)
 {
-	int z = parts_get_sprite_z(parts);
-	int z2 = parts_get_sprite_z2(parts);
+	int z = parts_get_sp_z(parts);
+	int z2 = parts_get_sp_z2(parts);
 	parts->sp.z = z;
 	parts->sp.z2 = z2;
 	struct parts *p;
 	PARTS_LIST_FOREACH(p) {
-		int pz = parts_get_sprite_z(p);
-		int pz2 = parts_get_sprite_z2(p);
+		int pz = parts_get_sp_z(p);
+		int pz2 = parts_get_sp_z2(p);
 		if (pz > z || (pz == z && pz2 > z2)) {
 			TAILQ_INSERT_BEFORE(p, parts, parts_list_entry);
 			goto done;
@@ -179,62 +173,61 @@ bool parts_exists(int parts_no)
 	return !!ht_get_int(parts_table, parts_no, NULL);
 }
 
-static void parts_state_free(struct parts_state *state)
+static void parts_sprite_free(struct parts_sprite *sprite)
 {
-	switch (state->type) {
-	case PARTS_UNINITIALIZED:
-	case PARTS_RECT_DETECTION:
-	case PARTS_LAYOUT_BOX:
+	switch (sprite->type) {
+	case PARTS_SPRITE_NONE:
+	case PARTS_SPRITE_RECT_DETECTION:
 		break;
-	case PARTS_CG:
-		gfx_delete_texture(&state->common.texture);
-		if (state->cg.name)
-			free_string(state->cg.name);
+	case PARTS_SPRITE_CG:
+		gfx_delete_texture(&sprite->common.texture);
+		if (sprite->cg.name)
+			free_string(sprite->cg.name);
 		break;
-	case PARTS_TEXT:
-		parts_text_free(&state->text);
+	case PARTS_SPRITE_TEXT:
+		parts_text_free(&sprite->text);
 		break;
-	case PARTS_ANIMATION:
-		for (unsigned i = 0; i < state->anim.nr_frames; i++) {
-			gfx_delete_texture(&state->anim.frames[i]);
+	case PARTS_SPRITE_ANIMATION:
+		for (unsigned i = 0; i < sprite->anim.nr_frames; i++) {
+			gfx_delete_texture(&sprite->anim.frames[i]);
 		}
-		free(state->anim.frames);
-		if (state->anim.cg_name)
-			free_string(state->anim.cg_name);
+		free(sprite->anim.frames);
+		if (sprite->anim.cg_name)
+			free_string(sprite->anim.cg_name);
 		break;
-	case PARTS_NUMERAL:
-		gfx_delete_texture(&state->common.texture);
+	case PARTS_SPRITE_NUMERAL:
+		gfx_delete_texture(&sprite->common.texture);
 		break;
-	case PARTS_HGAUGE:
-	case PARTS_VGAUGE:
-		gfx_delete_texture(&state->common.texture);
-		gfx_delete_texture(&state->gauge.cg);
+	case PARTS_SPRITE_HGAUGE:
+	case PARTS_SPRITE_VGAUGE:
+		gfx_delete_texture(&sprite->common.texture);
+		gfx_delete_texture(&sprite->gauge.cg);
 		break;
-	case PARTS_CONSTRUCTION_PROCESS:
-		gfx_delete_texture(&state->common.texture);
-		parts_clear_construction_process(&state->cproc);
+	case PARTS_SPRITE_CONSTRUCTION_PROCESS:
+		gfx_delete_texture(&sprite->common.texture);
+		parts_clear_construction_process(&sprite->cproc);
 		break;
-	case PARTS_FLASH:
-		parts_flash_free(&state->flash);
+	case PARTS_SPRITE_FLASH:
+		parts_flash_free(&sprite->flash);
 		break;
-	case PARTS_FLAT:
-		parts_flat_free(&state->flat);
+	case PARTS_SPRITE_FLAT:
+		parts_flat_free(&sprite->flat);
 		break;
-	case PARTS_MOVIE:
+	case PARTS_SPRITE_MOVIE:
 		// The texture is owned by the SACT sprite.
-		state->common.texture.handle = 0;
-		if (state->movie.sprite_no >= 0)
-			sact_SP_Delete(state->movie.sprite_no);
+		sprite->common.texture.handle = 0;
+		if (sprite->movie.sprite_no >= 0)
+			sact_SP_Delete(sprite->movie.sprite_no);
 		break;
-	case PARTS_3DLAYER:
-		state->common.texture.handle = 0;
-		if (state->layer3d.plugin >= 0)
-			ReignEngine_ReleasePlugin(state->layer3d.plugin);
-		if (state->layer3d.sprite_no >= 0)
-			sact_SP_Delete(state->layer3d.sprite_no);
+	case PARTS_SPRITE_3DLAYER:
+		sprite->common.texture.handle = 0;
+		if (sprite->layer3d.plugin >= 0)
+			ReignEngine_ReleasePlugin(sprite->layer3d.plugin);
+		if (sprite->layer3d.sprite_no >= 0)
+			sact_SP_Delete(sprite->layer3d.sprite_no);
 		break;
 	}
-	memset(state, 0, sizeof(struct parts_state));
+	memset(sprite, 0, sizeof(struct parts_sprite));
 }
 
 static struct text_style default_text_style = {
@@ -254,157 +247,128 @@ static struct text_style default_text_style = {
 	.font_size = NULL
 };
 
-void parts_state_reset(struct parts_state *state, enum parts_type type)
+// This does not remove a widget. To get a sprite, use parts_get_sprite().
+void parts_sprite_reset(struct parts_sprite *sprite, enum parts_sprite_type type)
 {
-	parts_state_free(state);
-	state->type = type;
+	parts_sprite_free(sprite);
+	sprite->type = type;
 	switch (type) {
-	case PARTS_TEXT:
-		state->text.ts = default_text_style;
+	case PARTS_SPRITE_TEXT:
+		sprite->text.ts = default_text_style;
 		break;
-	case PARTS_NUMERAL:
-		state->num.length = 1;
-		state->num.font_no = -1;
+	case PARTS_SPRITE_NUMERAL:
+		sprite->num.length = 1;
+		sprite->num.font_no = -1;
 		break;
-	case PARTS_CONSTRUCTION_PROCESS:
-		TAILQ_INIT(&state->cproc.ops);
+	case PARTS_SPRITE_CONSTRUCTION_PROCESS:
+		TAILQ_INIT(&sprite->cproc.ops);
 		break;
-	case PARTS_HGAUGE:
-	case PARTS_VGAUGE:
-		state->gauge.cg_no = -1;
-		state->gauge.rate = 0.0f;
+	case PARTS_SPRITE_HGAUGE:
+	case PARTS_SPRITE_VGAUGE:
+		sprite->gauge.cg_no = -1;
+		sprite->gauge.rate = 0.0f;
 		break;
-	case PARTS_3DLAYER:
-		state->layer3d.plugin = -1;
-		state->layer3d.sprite_no = -1;
+	case PARTS_SPRITE_3DLAYER:
+		sprite->layer3d.plugin = -1;
+		sprite->layer3d.sprite_no = -1;
 		break;
-	case PARTS_UNINITIALIZED:
-	case PARTS_CG:
-	case PARTS_ANIMATION:
-	case PARTS_FLASH:
-	case PARTS_FLAT:
-	case PARTS_RECT_DETECTION:
+	case PARTS_SPRITE_NONE:
+	case PARTS_SPRITE_CG:
+	case PARTS_SPRITE_ANIMATION:
+	case PARTS_SPRITE_FLASH:
+	case PARTS_SPRITE_FLAT:
+	case PARTS_SPRITE_RECT_DETECTION:
 		break;
-	case PARTS_MOVIE:
-		state->movie.sprite_no = -1;
-		break;
-	case PARTS_LAYOUT_BOX:
-		state->layout_box.layout_type = PARTS_LAYOUT_VERTICAL;
-		state->layout_box.align = 1;
+	case PARTS_SPRITE_MOVIE:
+		sprite->movie.sprite_no = -1;
 		break;
 	}
+}
+
+bool parts_is_visible(struct parts *parts)
+{
+	if (!parts->global.show)
+		return false;
+	for (struct parts *p = parts; p; p = p->parent) {
+		if (p->message_window && !parts_message_window_show)
+			return false;
+		struct parts *link = p->checkbox_show_link ? parts_try_get(p->checkbox_show_link) : NULL;
+		if (link && link->type == PARTS_TYPE_CHECKBOX && !link->widget.checkbox->checked)
+			return false;
+	}
+	return true;
+}
+
+// If the parts is a widget, the parts stops being a widget.
+struct parts_sprite *parts_get_sprite(struct parts *parts, int state,
+		enum parts_sprite_type type)
+{
+	if (parts->type != PARTS_TYPE_SPRITE)
+		parts_type_reset(parts, PARTS_TYPE_SPRITE, PARTS_SPRITE_NONE);
+	struct parts_sprite *s = &parts->sprites[state];
+	if (s->type != type)
+		parts_sprite_reset(s, type);
+	return s;
 }
 
 struct parts_cg *parts_get_cg(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_CG) {
-		parts_state_reset(&parts->states[state], PARTS_CG);
-	}
-	return &parts->states[state].cg;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_CG)->cg;
 }
 
 struct parts_text *parts_get_text(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_TEXT) {
-		parts_state_reset(&parts->states[state], PARTS_TEXT);
-	}
-	return &parts->states[state].text;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_TEXT)->text;
 }
 
 struct parts_animation *parts_get_animation(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_ANIMATION) {
-		parts_state_reset(&parts->states[state], PARTS_ANIMATION);
-	}
-	return &parts->states[state].anim;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_ANIMATION)->anim;
 }
 
 struct parts_numeral *parts_get_numeral(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_NUMERAL) {
-		parts_state_reset(&parts->states[state], PARTS_NUMERAL);
-	}
-	return &parts->states[state].num;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_NUMERAL)->num;
 }
 
 struct parts_gauge *parts_get_hgauge(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_HGAUGE) {
-		parts_state_reset(&parts->states[state], PARTS_HGAUGE);
-	}
-	return &parts->states[state].gauge;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_HGAUGE)->gauge;
 }
 
 struct parts_gauge *parts_get_vgauge(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_VGAUGE) {
-		parts_state_reset(&parts->states[state], PARTS_VGAUGE);
-	}
-	return &parts->states[state].gauge;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_VGAUGE)->gauge;
 }
 
 struct parts_construction_process *parts_get_construction_process(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_CONSTRUCTION_PROCESS) {
-		parts_state_reset(&parts->states[state], PARTS_CONSTRUCTION_PROCESS);
-	}
-	return &parts->states[state].cproc;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_CONSTRUCTION_PROCESS)->cproc;
 }
 
 struct parts_flash *parts_get_flash(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_FLASH) {
-		parts_state_reset(&parts->states[state], PARTS_FLASH);
-	}
-	return &parts->states[state].flash;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_FLASH)->flash;
 }
 
 struct parts_flat *parts_get_flat(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_FLAT) {
-		parts_state_reset(&parts->states[state], PARTS_FLAT);
-	}
-	return &parts->states[state].flat;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_FLAT)->flat;
 }
 
 struct parts_movie *parts_get_movie(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_MOVIE) {
-		parts_state_reset(&parts->states[state], PARTS_MOVIE);
-	}
-	return &parts->states[state].movie;
-}
-
-struct parts_layout_box *parts_get_layout_box(struct parts *parts)
-{
-	if (parts->states[0].type != PARTS_LAYOUT_BOX) {
-		parts_state_reset(&parts->states[0], PARTS_LAYOUT_BOX);
-	}
-	return &parts->states[0].layout_box;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_MOVIE)->movie;
 }
 
 struct parts_3dlayer *parts_get_3dlayer(struct parts *parts, int state)
 {
-	if (parts->states[state].type != PARTS_3DLAYER) {
-		parts_state_reset(&parts->states[state], PARTS_3DLAYER);
-	}
-	return &parts->states[state].layer3d;
+	return &parts_get_sprite(parts, state, PARTS_SPRITE_3DLAYER)->layer3d;
 }
 
 static Point calculate_offset(int mode, int w, int h)
 {
-	switch (mode) {
-	case 1:  return (Point) {    0, 0    }; // top-left
-	case 2:  return (Point) { -w/2, 0    }; // top-center
-	case 3:  return (Point) {   -w, 0    }; // top-right
-	case 4:  return (Point) {    0, -h/2 }; // middle-left
-	case 5:  return (Point) { -w/2, -h/2 }; // middle-center
-	case 6:  return (Point) {   -w, -h/2 }; // middle-right
-	case 7:  return (Point) {    0, -h   }; // bottom-left
-	case 8:  return (Point) { -w/2, -h   }; // bottom-center
-	case 9:  return (Point) {   -w, -h   }; // bottom-right
-	default: return (Point) { mode, (3*h)/4 }; // why...
-	}
+	return (Point) { -parts_align_x(mode, w), -parts_align_y(mode, h) };
 }
 
 /*
@@ -439,18 +403,12 @@ static void parts_common_recalculate_hitbox(struct parts *parts, struct parts_co
 void parts_recalculate_hitbox(struct parts *parts)
 {
 	for (int i = 0; i < PARTS_NR_STATES; i++) {
-		parts_common_recalculate_hitbox(parts, &parts->states[i].common);
+		parts_common_recalculate_hitbox(parts, &parts->sprites[i].common);
 	}
 }
 
 static void parts_update_global_pos(struct parts *parts, Point parent_pos)
 {
-	if (parts->parent && parts->parent->states[0].type == PARTS_LAYOUT_BOX
-			&& parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE) {
-		parent_pos.x += parts->parent->states[0].common.origin_offset.x;
-		parent_pos.y += parts->parent->states[0].common.origin_offset.y;
-	}
-
 	parts->global.pos = (Point) {
 		parent_pos.x + parts->local.pos.x,
 		parent_pos.y + parts->local.pos.y
@@ -838,15 +796,10 @@ static int parts_load_numeral_font_combined(int cg_no, int w[12])
 		struct parts_numeral_font *font = &parts_numeral_fonts[i];
 		if (font->type != PARTS_NUMERAL_FONT_COMBINED || font->cg_no != cg_no)
 			continue;
-		bool not_match = false;
-		for (int d = 0; d < 12; d++) {
-			if (w[d] != font->width[d]) {
-				not_match = true;
-				break;
-			}
+		for (int i = 0; i < 12; i++) {
+			if (w[i] != font->width[i])
+				continue;
 		}
-		if (not_match)
-			continue;
 		return i;
 	}
 
@@ -936,11 +889,14 @@ bool parts_numeral_set_number(struct parts *parts, struct parts_numeral *num, in
 	return parts_numeral_update(parts, num);
 }
 
-void parts_set_state(struct parts *parts, enum parts_state_type state)
+void parts_set_state(struct parts *parts, enum parts_state state)
 {
-	if (parts->lock_input_state)
+	// Scrollbar input states belong to its individual inner controls.
+	if (parts_is_scrollbar(parts))
 		return;
-	while (state > PARTS_STATE_DEFAULT && parts->states[state].type == PARTS_UNINITIALIZED)
+	if (parts->lock_input_state && parts->type == PARTS_TYPE_SPRITE)
+		return;
+	while (state > PARTS_STATE_DEFAULT && parts->sprites[state].type == PARTS_SPRITE_NONE)
 		state--;
 	if (parts->state != state) {
 		parts->state = state;
@@ -979,15 +935,15 @@ static bool parts_animation_update(struct parts_animation *anim, int passed_time
 static void parts_update_loop(struct parts *parts, int passed_time)
 {
 	bool dirty = false;
-	switch (parts->states[parts->state].type) {
-	case PARTS_ANIMATION:
-		dirty = parts_animation_update(&parts->states[parts->state].anim, passed_time);
+	switch (parts->sprites[parts->state].type) {
+	case PARTS_SPRITE_ANIMATION:
+		dirty = parts_animation_update(&parts->sprites[parts->state].anim, passed_time);
 		break;
-	case PARTS_FLASH:
-		dirty = parts_flash_update(&parts->states[parts->state].flash, passed_time);
+	case PARTS_SPRITE_FLASH:
+		dirty = parts_flash_update(&parts->sprites[parts->state].flash, passed_time);
 		break;
-	case PARTS_FLAT:
-		dirty = parts_flat_update(&parts->states[parts->state].flat, passed_time);
+	case PARTS_SPRITE_FLAT:
+		dirty = parts_flat_update(&parts->sprites[parts->state].flat, passed_time);
 		break;
 	default:
 		break;
@@ -1000,8 +956,7 @@ static void parts_update_animation(int passed_time)
 {
 	struct parts *parts;
 	PARTS_LIST_FOREACH(parts) {
-		if (!parts->is_back_scene)
-			parts_update_loop(parts, passed_time);
+		parts_update_loop(parts, passed_time);
 	}
 }
 
@@ -1013,12 +968,14 @@ void parts_release(int parts_no)
 
 	struct parts *parts = slot->value;
 	parts_input_reset_drag(parts);
+	parts_widget_free(parts);
 	parts_clear_motion(parts);
-	parts_vscrollbar_free(parts);
-	parts_hscrollbar_free(parts);
-	parts_checkbox_free(parts);
 	for (int i = 0; i < PARTS_NR_STATES; i++) {
-		parts_state_free(&parts->states[i]);
+		parts_sprite_free(&parts->sprites[i]);
+	}
+	for (int i = 0; i < PARTS_NR_STATES; i++) {
+		if (parts->sound_names[i])
+			free_string(parts->sound_names[i]);
 	}
 
 	// break parent/child relationships
@@ -1042,7 +999,6 @@ void parts_release(int parts_no)
 
 void parts_release_all(void)
 {
-	PE_ActivityReset();
 	while (!TAILQ_EMPTY(&parts_list)) {
 		struct parts *parts = TAILQ_FIRST(&parts_list);
 		parts_release(parts->no);
@@ -1124,20 +1080,12 @@ static void parts_combine_params(struct parts_params *parent, struct parts_param
 			? child->alpha_clipper_parts_no : parent->alpha_clipper_parts_no;
 }
 
-static void parts_measure_layout(struct parts *parts);
-
 static void parts_update_component(struct parts *parts)
 {
-	if (parts->states[0].type == PARTS_LAYOUT_BOX) parts_measure_layout(parts);
 	parts_combine_params(parts->parent ? &parts->parent->global : &root_params,
 			&parts->local, &parts->global);
-	if (parts->parent && parts->parent->states[0].type == PARTS_LAYOUT_BOX
-			&& parts->parent->states[0].layout_box.layout_type == PARTS_LAYOUT_FREE) {
-		parts->global.pos.x += parts->parent->states[0].common.origin_offset.x;
-		parts->global.pos.y += parts->parent->states[0].common.origin_offset.y;
-	}
-	if (parts_get_sprite_z(parts) != parts->sp.z
-			|| parts_get_sprite_z2(parts) != parts->sp.z2) {
+	if (parts_get_sp_z(parts) != parts->sp.z
+			|| parts_get_sp_z2(parts) != parts->sp.z2) {
 		parts_list_resort(parts);
 	}
 
@@ -1152,6 +1100,19 @@ static void parts_update_component(struct parts *parts)
 	PARTS_FOREACH_CHILD(child, parts) {
 		parts_update_component(child);
 	}
+}
+
+void parts_set_parent(struct parts *parts, struct parts *parent)
+{
+	if (parts->parent)
+		TAILQ_REMOVE(&parts->parent->children, parts, child_list_entry);
+	parts->parent = parent;
+	TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
+	parts->pending_parent = -1;
+
+	// if parent is layout box, mark it dirty so that it can re-layout its children
+	if (parent->type == PARTS_TYPE_LAYOUTBOX)
+		parts_component_dirty(parent);
 }
 
 void PE_UpdateComponent(possibly_unused int passed_time)
@@ -1169,17 +1130,8 @@ void PE_UpdateComponent(possibly_unused int passed_time)
 
 		// update parent
 		struct parts *parent;
-		if (parts->pending_parent >= 0 && (parent = parts_try_get(parts->pending_parent))) {
-			if (parts->parent) {
-				TAILQ_REMOVE(&parts->parent->children, parts, child_list_entry);
-			}
-			parts->parent = parent;
-			TAILQ_INSERT_TAIL(&parent->children, parts, child_list_entry);
-
-			// if parent is layout box, mark it dirty so that it can re-layout its children
-			if (parent->states[0].type == PARTS_LAYOUT_BOX)
-				parts_component_dirty(parent);
-		}
+		if (parts->pending_parent >= 0 && (parent = parts_try_get(parts->pending_parent)))
+			parts_set_parent(parts, parent);
 		// TODO: should the child be orphaned if it already has a parent and an invalid
 		//       parent no is given?
 		parts->pending_parent = -1;
@@ -1197,12 +1149,15 @@ bool parts_message_window_show = true;
 
 void PE_Update(int passed_time, bool message_window_show)
 {
-	input_begin_frame(INPUT_FRAME_PARTS);
 	parts_message_window_show = message_window_show;
 	PE_UpdateComponent(passed_time);
 	audio_update();
 	parts_update_animation(passed_time);
 	PE_UpdateInputState(passed_time);
+	struct parts *parts;
+	PARTS_LIST_FOREACH(parts) {
+		parts_widget_update(parts);
+	}
 	parts_render_update();
 }
 
@@ -1231,14 +1186,14 @@ bool PE_SetPartsCG(int parts_no, struct string *cg_name, int sprite_deform, int 
 		return false;
 
 	struct parts *parts = parts_get(parts_no);
+	struct parts_cg *cg = parts_get_cg(parts, state);
 	parts->sprite_deform = sprite_deform;
 	if (!cg_name || *(cg_name->text) == '\0') {
-		parts_state_reset(&parts->states[state], PARTS_CG);
+		parts_sprite_reset(&parts->sprites[state], PARTS_SPRITE_CG);
 		parts_dirty(parts);
 		return true;
 	}
 
-	struct parts_cg *cg = parts_get_cg(parts, state);
 	return parts_cg_set(parts, cg, cg_name);
 }
 
@@ -1248,14 +1203,14 @@ bool PE_SetPartsCG_by_index(int parts_no, int cg_no, int sprite_deform, int stat
 		return false;
 
 	struct parts *parts = parts_get(parts_no);
+	struct parts_cg *cg = parts_get_cg(parts, state);
 	parts->sprite_deform = sprite_deform;
 	if (!cg_no) {
-		parts_state_reset(&parts->states[state], PARTS_CG);
+		parts_sprite_reset(&parts->sprites[state], PARTS_SPRITE_CG);
 		parts_dirty(parts);
 		return true;
 	}
 
-	struct parts_cg *cg = parts_get_cg(parts, state);
 	return parts_cg_set_by_index(parts, cg, cg_no);
 }
 
@@ -1267,14 +1222,14 @@ bool PE_SetPartsCG_by_string_index(int parts_no, struct string *cg_name,
 		return false;
 
 	struct parts *parts = parts_get(parts_no);
+	struct parts_cg *cg = parts_get_cg(parts, state);
 	parts->sprite_deform = sprite_deform;
 	if (!cg_name) {
-		parts_state_reset(&parts->states[state], PARTS_CG);
+		parts_sprite_reset(&parts->sprites[state], PARTS_SPRITE_CG);
 		parts_dirty(parts);
 		return true;
 	}
 
-	struct parts_cg *cg = parts_get_cg(parts, state);
 	int cg_no = atoi(cg_name->text);
 	if (cg_no) {
 		if (!parts_cg_set_by_index(parts, cg, atoi(cg_name->text)))
@@ -1811,49 +1766,18 @@ int PE_GetPartsY(int parts_no)
 	return parts_get(parts_no)->local.pos.y;
 }
 
-static void parts_measure_layout(struct parts *parts)
-{
-	struct parts *child;
-	TAILQ_FOREACH(child, &dirty_list, dirty_list_entry) {
-		if (child->pending_parent != parts->no)
-			continue;
-		struct parts *ancestor = parts;
-		while (ancestor && ancestor != child)
-			ancestor = ancestor->parent;
-		if (ancestor)
-			continue;
-		if (child->parent)
-			TAILQ_REMOVE(&child->parent->children, child, child_list_entry);
-		child->parent = parts;
-		TAILQ_INSERT_TAIL(&parts->children, child, child_list_entry);
-		child->pending_parent = -1;
-		parts_component_dirty(parts);
-	}
-	PARTS_FOREACH_CHILD(child, parts) {
-		if (child->states[0].type == PARTS_LAYOUT_BOX)
-			parts_measure_layout(child);
-	}
-	parts_do_layout(parts);
-}
-
 int PE_GetPartsWidth(int parts_no, int state)
 {
 	if (!parts_state_valid(--state))
 		return 0;
-	struct parts *parts = parts_get(parts_no);
-	if (parts->states[state].type == PARTS_LAYOUT_BOX)
-		parts_measure_layout(parts);
-	return parts->states[state].common.w;
+	return parts_get(parts_no)->sprites[state].common.w;
 }
 
 int PE_GetPartsHeight(int parts_no, int state)
 {
 	if (!parts_state_valid(--state))
 		return 0;
-	struct parts *parts = parts_get(parts_no);
-	if (parts->states[state].type == PARTS_LAYOUT_BOX)
-		parts_measure_layout(parts);
-	return parts->states[state].common.h;
+	return parts_get(parts_no)->sprites[state].common.h;
 }
 
 int PE_GetPartsUpperLeftPosX(int parts_no, int state)
@@ -1861,8 +1785,9 @@ int PE_GetPartsUpperLeftPosX(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return 0;
 	struct parts *parts = parts_get(parts_no);
-	int x = parts->states[state].common.hitbox.x;
-	x += parts->global.pos.x - parts->local.pos.x;
+	int x = parts->sprites[state].common.hitbox.x;
+	if (parts->parent)
+		x += parts->parent->global.pos.x;
 	return x;
 }
 
@@ -1871,8 +1796,9 @@ int PE_GetPartsUpperLeftPosY(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return 0;
 	struct parts *parts = parts_get(parts_no);
-	int y = parts->states[state].common.hitbox.y;
-	y += parts->global.pos.y - parts->local.pos.y;
+	int y = parts->sprites[state].common.hitbox.y;
+	if (parts->parent)
+		y += parts->parent->global.pos.y;
 	return y;
 }
 
@@ -1931,11 +1857,6 @@ void PE_SetParentPartsNumber(int parts_no, int parent_parts_no)
 	parts_component_dirty(parts);
 }
 
-void PE_AddChild(int parent_parts_no, int parts_no)
-{
-	PE_SetParentPartsNumber(parts_no, parent_parts_no);
-}
-
 int PE_GetParentPartsNumber(int parts_no)
 {
 	struct parts *parts = parts_get(parts_no);
@@ -1985,11 +1906,13 @@ float PE_GetPartsMagY(int parts_no)
 
 void PE_SetPartsRotateX(int parts_no, float rot_x)
 {
+	UNIMPLEMENTED("(%d, %f)", parts_no, rot_x);
 	parts_set_rotation_x(parts_get(parts_no), rot_x);
 }
 
 void PE_SetPartsRotateY(int parts_no, float rot_y)
 {
+	UNIMPLEMENTED("(%d, %f)", parts_no, rot_y);
 	parts_set_rotation_y(parts_get(parts_no), rot_y);
 }
 
@@ -2072,12 +1995,29 @@ void PE_SetInputState(int parts_no, int state)
 		WARNING("invalid input state: %d", state);
 		return;
 	}
-	parts_set_state(parts_get(parts_no), state);
+	struct parts *parts = parts_get(parts_no);
+	if (parts->type == PARTS_TYPE_SPRITE)
+		parts_set_state(parts, state);
 }
 
 int PE_GetInputState(int parts_no)
 {
-	return parts_get(parts_no)->state + 1;
+	struct parts *parts = parts_get(parts_no);
+	enum parts_state state = parts->state;
+	switch (parts->type) {
+	case PARTS_TYPE_SPRITE:
+		break;
+	case PARTS_TYPE_BUTTON:
+	case PARTS_TYPE_CHECKBOX:
+	case PARTS_TYPE_VSCROLLBAR:
+	case PARTS_TYPE_HSCROLLBAR:
+		state = parts->is_hovered ? PARTS_STATE_HOVERED : PARTS_STATE_DEFAULT;
+		break;
+	default:
+		state = PARTS_STATE_DEFAULT;
+		break;
+	}
+	return state + 1;
 }
 
 void PE_SetComponentType(int parts_no, int type, int state)
@@ -2085,25 +2025,31 @@ void PE_SetComponentType(int parts_no, int type, int state)
 	if (!parts_state_valid(--state))
 		return;
 	struct parts *parts = parts_get(parts_no);
-	enum parts_type pt = PARTS_UNINITIALIZED;
+	enum parts_sprite_type pt = PARTS_SPRITE_NONE;
 	switch (type) {
-	case 8:  pt = PARTS_LAYOUT_BOX; break;
-	case 11: pt = PARTS_CG; break;
-	case 12: pt = PARTS_ANIMATION; break;
-	case 13: pt = PARTS_TEXT; break;
-	case 14: pt = PARTS_HGAUGE; break;
-	case 15: pt = PARTS_VGAUGE; break;
-	case 16: pt = PARTS_NUMERAL; break;
-	case 17: pt = PARTS_RECT_DETECTION; break;
-	case 18: pt = PARTS_CONSTRUCTION_PROCESS; break;
-	case 20: pt = PARTS_FLAT; break;
-	case 21: pt = PARTS_3DLAYER; break;
-	case 22: pt = PARTS_MOVIE; break;
+	case PARTS_TYPE_BUTTON:
+	case PARTS_TYPE_CHECKBOX:
+	case PARTS_TYPE_VSCROLLBAR:
+	case PARTS_TYPE_HSCROLLBAR:
+	case PARTS_TYPE_LAYOUTBOX:
+	case PARTS_TYPE_RADIOBOX:
+		parts_set_type(parts, type);
+		return;
+	case 11: pt = PARTS_SPRITE_CG; break;
+	case 12: pt = PARTS_SPRITE_ANIMATION; break;
+	case 13: pt = PARTS_SPRITE_TEXT; break;
+	case 14: pt = PARTS_SPRITE_HGAUGE; break;
+	case 15: pt = PARTS_SPRITE_VGAUGE; break;
+	case 16: pt = PARTS_SPRITE_NUMERAL; break;
+	case 17: pt = PARTS_SPRITE_RECT_DETECTION; break;
+	case 18: pt = PARTS_SPRITE_CONSTRUCTION_PROCESS; break;
+	case 20: pt = PARTS_SPRITE_FLAT; break;
+	case 21: pt = PARTS_SPRITE_3DLAYER; break;
+	case 22: pt = PARTS_SPRITE_MOVIE; break;
 	default:
 		VM_ERROR("unknown component type %d", type);
 	}
-	if (parts->states[state].type != pt)
-		parts_state_reset(&parts->states[state], pt);
+	parts_get_sprite(parts, state, pt);
 }
 
 int PE_GetComponentType(int parts_no, int state)
@@ -2114,25 +2060,26 @@ int PE_GetComponentType(int parts_no, int state)
 	if (!parts)
 		return -1;
 
-	switch (parts->states[state].type) {
-	case PARTS_LAYOUT_BOX: return 8;
-	case PARTS_UNINITIALIZED:  // defaluts to CG
-	case PARTS_CG:
+	if (parts->type != PARTS_TYPE_SPRITE)
+		return parts->type;
+	switch (parts->sprites[state].type) {
+	case PARTS_SPRITE_NONE:  // defaluts to CG
+	case PARTS_SPRITE_CG:
 		return 11;
-	case PARTS_ANIMATION: return 12;
-	case PARTS_TEXT: return 13;
-	case PARTS_HGAUGE: return 14;
-	case PARTS_VGAUGE: return 15;
-	case PARTS_NUMERAL: return 16;
-	case PARTS_RECT_DETECTION: return 17;
-	case PARTS_CONSTRUCTION_PROCESS: return 18;
-	case PARTS_FLAT: return 20;
-	case PARTS_3DLAYER: return 21;
-	case PARTS_MOVIE: return 22;
-	case PARTS_FLASH:
+	case PARTS_SPRITE_ANIMATION: return 12;
+	case PARTS_SPRITE_TEXT: return 13;
+	case PARTS_SPRITE_HGAUGE: return 14;
+	case PARTS_SPRITE_VGAUGE: return 15;
+	case PARTS_SPRITE_NUMERAL: return 16;
+	case PARTS_SPRITE_RECT_DETECTION: return 17;
+	case PARTS_SPRITE_CONSTRUCTION_PROCESS: return 18;
+	case PARTS_SPRITE_FLAT: return 20;
+	case PARTS_SPRITE_3DLAYER: return 21;
+	case PARTS_SPRITE_MOVIE: return 22;
+	case PARTS_SPRITE_FLASH:
 		break;
 	}
-	VM_ERROR("unsupported component type %d", parts->states[state].type);
+	VM_ERROR("unsupported component type %d", parts->sprites[state].type);
 }
 
 bool PE_SetPartsRectangleDetectionSize(int parts_no, int w, int h, int state)
@@ -2142,9 +2089,8 @@ bool PE_SetPartsRectangleDetectionSize(int parts_no, int w, int h, int state)
 	struct parts *parts = parts_try_get(parts_no);
 	if (!parts)
 		return false;
-	if (parts->states[state].type != PARTS_RECT_DETECTION)
-		parts_state_reset(&parts->states[state], PARTS_RECT_DETECTION);
-	parts_set_dims(parts, &parts->states[state].common, w, h);
+	struct parts_sprite *s = parts_get_sprite(parts, state, PARTS_SPRITE_RECT_DETECTION);
+	parts_set_dims(parts, &s->common, w, h);
 	return true;
 }
 
@@ -2177,16 +2123,15 @@ static void ctrl_stack_init(void)
 	PE_AddController(-1);
 }
 
-// Adds a new controller to the stack and makes it active. The `index`
-// parameter specifies the position in the stack at which to insert the new
-// controller; -1 means "insert directly after the currently active
-// controller". Rance03 AddTopLayer explicitly passes the current top ID.
-// Insertion below the top would require stable IDs and is not supported.
-int PE_AddController(int index)
+// Adds a controller after the one with the specified ID and makes it active.
+// An unknown ID (including -1) uses the active controller. Only appending to
+// the stack is supported.
+int PE_AddController(int controller_id)
 {
-	int after = index == -1 ? ctrl_stack.active : index;
-	if (ctrl_stack.nr_controllers > 0 && after != ctrl_stack.nr_controllers - 1)
-		VM_ERROR("insertion below the top controller is not supported (got %d)", index);
+	int base = controller_id >= 0 && controller_id < ctrl_stack.nr_controllers
+		? controller_id : ctrl_stack.active;
+	if (ctrl_stack.nr_controllers > 0 && base != ctrl_stack.nr_controllers - 1)
+		VM_ERROR("cannot add controller after non-top controller %d", base);
 	if (ctrl_stack.nr_controllers >= PARTS_CONTROLLER_STACK_MAX)
 		VM_ERROR("controller stack overflow");
 
@@ -2195,17 +2140,15 @@ int PE_AddController(int index)
 	return no;
 }
 
-// Removes the controller at position `index` from the stack, releases all
-// parts belonging to it, and returns their parts numbers in
-// `erase_number_list`. `index == -1` means "remove the currently active
-// controller". Rance03 resolves -1 to the explicit active ID before calling.
-// Removal below the top is not supported because IDs are stack indices.
-void PE_RemoveController(struct page **erase_number_list, int index)
+// Removes the controller with the specified ID and returns the numbers of its
+// parts in `erase_number_list`. An unknown ID (including -1) uses the active
+// controller. Only popping the top controller is supported.
+void PE_RemoveController(struct page **erase_number_list, int controller_id)
 {
-	int ctrl_no = index == -1 ? ctrl_stack.active : index;
-	if (ctrl_stack.nr_controllers == 0 ||
-			ctrl_no != ctrl_stack.nr_controllers - 1 || ctrl_no != ctrl_stack.active)
-		VM_ERROR("removal requires the active top controller (got %d)", index);
+	int ctrl_no = controller_id >= 0 && controller_id < ctrl_stack.nr_controllers
+		? controller_id : ctrl_stack.active;
+	if (ctrl_stack.nr_controllers == 0 || ctrl_no != ctrl_stack.nr_controllers - 1)
+		VM_ERROR("cannot remove non-top controller %d", ctrl_no);
 
 	// Collect and release parts belonging to this controller
 	struct parts *p = TAILQ_FIRST(&parts_list);
@@ -2251,16 +2194,6 @@ int PE_get_nr_controllers(void)
 	return ctrl_stack.nr_controllers;
 }
 
-void PE_SetWantSaveBackScene(int parts_no, bool enable)
-{
-	parts_get(parts_no)->want_save_back_scene = enable;
-}
-
-bool PE_IsWantSaveBackScene(int parts_no)
-{
-	return parts_get(parts_no)->want_save_back_scene;
-}
-
 void PE_parts_set_want_save(int parts_no, bool want_save)
 {
 	parts_get(parts_no)->want_save = want_save;
@@ -2284,22 +2217,17 @@ int PE_parts_get_absolute_z(int parts_no)
 	return parts ? parts->global.z : 0;
 }
 
-
-static int parts_absolute_max_z(struct parts *parts)
-{
-	int result = parts->global.z;
-	struct parts *child;
-	PARTS_FOREACH_CHILD(child, parts) {
-		result = max(result, parts_absolute_max_z(child));
-	}
-	return result;
-}
-
 int PE_parts_get_absolute_max_z(int parts_no)
 {
-	PE_UpdateComponent(0);
 	struct parts *parts = parts_try_get(parts_no);
-	return parts ? parts_absolute_max_z(parts) : 0;
+	if (!parts)
+		return 0;
+	int z = parts->global.z;
+	struct parts *child;
+	PARTS_FOREACH_CHILD(child, parts) {
+		z = max(z, PE_parts_get_absolute_max_z(child->no));
+	}
+	return z;
 }
 
 void PE_parts_set_lock_input_state(int parts_no, bool lock)
@@ -2337,10 +2265,10 @@ int PE_get_movie_sprite(int parts_no, int state)
 		return -1;
 
 	struct parts *parts = parts_try_get(parts_no);
-	if (!parts || parts->states[state].type != PARTS_MOVIE)
+	if (!parts || parts->sprites[state].type != PARTS_SPRITE_MOVIE)
 		return -1;
 
-	return parts->states[state].movie.sprite_no;
+	return parts->sprites[state].movie.sprite_no;
 }
 
 bool parts_3dlayer_create_plugin(struct parts_3dlayer *l)
@@ -2386,9 +2314,9 @@ int PE_GetParts3DLayerPluginID(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return -1;
 	struct parts *parts = parts_try_get(parts_no);
-	if (!parts || parts->states[state].type != PARTS_3DLAYER)
+	if (!parts || parts->sprites[state].type != PARTS_SPRITE_3DLAYER)
 		return -1;
-	return parts->states[state].layer3d.plugin;
+	return parts->sprites[state].layer3d.plugin;
 }
 
 bool PE_ReleaseParts3DLayerPluginID(int parts_no, int state)
@@ -2396,9 +2324,9 @@ bool PE_ReleaseParts3DLayerPluginID(int parts_no, int state)
 	if (!parts_state_valid(--state))
 		return false;
 	struct parts *parts = parts_try_get(parts_no);
-	if (!parts || parts->states[state].type != PARTS_3DLAYER)
+	if (!parts || parts->sprites[state].type != PARTS_SPRITE_3DLAYER)
 		return false;
-	struct parts_3dlayer *l = &parts->states[state].layer3d;
+	struct parts_3dlayer *l = &parts->sprites[state].layer3d;
 	if (l->plugin < 0)
 		return false;
 	ReignEngine_ReleasePlugin(l->plugin);

@@ -32,11 +32,6 @@ target_compile_definitions(xsystem4 PRIVATE
   USE_GLES
   )
 
-option(RANCE03_SKIP_MOVIES "Skip unavailable movies in Rance03 trial builds" OFF)
-if(RANCE03_SKIP_MOVIES)
-  target_compile_definitions(xsystem4 PRIVATE RANCE03_SKIP_MOVIES)
-endif()
-
 target_include_directories(xsystem4 PRIVATE include)
 
 execute_process(
@@ -60,7 +55,6 @@ target_sources(xsystem4 PRIVATE
   src/font_freetype.c
   src/font_fnl.c
   src/format.c
-  src/governor.c
   src/hacks.c
   src/heap.c
   src/icon.c
@@ -78,7 +72,6 @@ target_sources(xsystem4 PRIVATE
   src/swf.c
   src/system4.c
   src/text.c
-  src/touch_gesture.c
   src/util.c
   src/video.c
   src/vm.c
@@ -108,8 +101,6 @@ target_sources(xsystem4 PRIVATE
   src/parts/activity.c
   src/parts/button.c
   src/parts/checkbox.c
-  src/parts/vscrollbar.c
-  src/parts/hscrollbar.c
   src/parts/construction.c
   src/parts/debug.c
   src/parts/flash.c
@@ -119,13 +110,15 @@ target_sources(xsystem4 PRIVATE
   src/parts/message.c
   src/parts/motion.c
   src/parts/parts.c
+  src/parts/radiobox.c
   src/parts/render.c
+  src/parts/scrollbar.c
   src/parts/text.c
   src/parts/save.c
+  src/parts/widget.c
 
   src/hll/ACXLoader.c
   src/hll/ADVSYS.c
-  src/hll/ADVEngine.c
   src/hll/AFAFactory.c
   src/hll/AliceLogo.c
   src/hll/AliceLogo2.c
@@ -140,7 +133,6 @@ target_sources(xsystem4 PRIVATE
   src/hll/CGManager.c
   src/hll/CharSpriteManager.c
   src/hll/ChipmunkSpriteEngine.c
-  src/hll/Clipboard.c
   src/hll/ChrLoader.c
   src/hll/CommonSystemData.c
   src/hll/Confirm.c
@@ -165,7 +157,6 @@ target_sources(xsystem4 PRIVATE
   src/hll/DrawSnow.c
   src/hll/File.c
   src/hll/File2.c
-  src/hll/FileDialog.c
   src/hll/FileOperation.c
   src/hll/FillAngle.c
   src/hll/GoatGUIEngine.c
@@ -176,7 +167,6 @@ target_sources(xsystem4 PRIVATE
   src/hll/IbisInputEngine.c
   src/hll/InputDevice.c
   src/hll/InputString.c
-  src/hll/InstallInfo.c
   src/hll/KiwiSoundEngine.c
   src/hll/LoadCG.c
   src/hll/MADLoader.c
@@ -211,9 +201,7 @@ target_sources(xsystem4 PRIVATE
   src/hll/StoatSpriteEngine.c
   src/hll/StretchHelper.c
   src/hll/SystemService.c
-  src/hll/Sys43VM.c
   src/hll/SystemServiceEx.c
-  src/hll/TextFile.c
   src/hll/Timer.c
   src/hll/Toushin3Loader.c
   src/hll/vmAnime.c

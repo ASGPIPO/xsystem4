@@ -65,14 +65,11 @@ static struct font *load_font(enum font_face type)
 			return font;
 		WARNING("Failed to load font '%s'; using the default font", config.font_paths[type]);
 	}
-	// This CP936 release needs the installed font's simplified Chinese glyphs.
-	enum font_face default_type = type == FONT_GOTHIC && sjis_get_encoding() == SJIS_ENCODING_CP936
-		? FONT_MINCHO : type;
 	// installed default font
-	if ((font = ft_font_load(default_font_paths[default_type])))
+	if ((font = ft_font_load(default_font_paths[type])))
 		return font;
 	// local default font
-	if ((font = ft_font_load(local_font_paths[default_type])))
+	if ((font = ft_font_load(local_font_paths[type])))
 		return font;
 	ERROR("Failed to load %s font", type == FONT_GOTHIC ? "gothic" : "mincho");
 }
@@ -105,12 +102,7 @@ static struct font *get_font(unsigned face)
 	if (face > 255) {
 		face -= 256;
 		if (face >= MAX_FNL_FONTS || !font_fnl[face]) {
-			static bool warned[MAX_FNL_FONTS] = {0};
-			if (face >= MAX_FNL_FONTS || !warned[face]) {
-				if (face < MAX_FNL_FONTS)
-					warned[face] = true;
-				WARNING("Invalid fnl face: %u", face);
-			}
+			WARNING("Invalid fnl face: %u", face);
 			return font_ttf[0];
 		}
 		return font_fnl[face];
@@ -183,6 +175,25 @@ float gfx_size_char(struct text_style *ts, const char *ch)
 	return w * ts->scale_x;
 }
 
+/*
+ * Like gfx_size_char, but also large enough to contain the rendered glyph.
+ * Glyphs in proportional fonts can be wider than their nominal size (e.g.
+ * 'M' or 'W' in a non-monospace font is wider than size/2).
+ */
+float gfx_size_char_extent(struct text_style *ts, const char *ch)
+{
+	float w = gfx_size_char(ts, ch);
+	struct font_size *size = text_style_font_size(ts);
+	uint32_t code = char_to_code(ch, size->font->charmap);
+	struct glyph *glyph = font_get_glyph(size, code, gfx_int_to_font_weight(ts->weight));
+	if (!glyph)
+		return w;
+	float glyph_w = glyph->rect.w * config.text_x_scale;
+	if (gfx_text_advance_edges)
+		glyph_w += ts->edge_left + ts->edge_right + ceilf(ts->bold_width)*2;
+	return max(w, glyph_w * ts->scale_x);
+}
+
 float gfx_size_text(struct text_style *ts, const char *text)
 {
 	struct font_size *size = text_style_font_size(ts);
@@ -220,7 +231,7 @@ float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm)
 		// get glyph for character
 		float scale_x = *msg == ' ' ? tm->space_scale_x : tm->scale_x;
 		uint32_t code = char_to_code(msg, tm->font_size->font->charmap);
-		msg += sjis_char_size(msg);
+		msg += SJIS_2BYTE(*msg) ? 2 : 1;
 		struct glyph *glyph = font_get_glyph(tm->font_size, code, tm->weight);
 		if (!glyph)
 			continue;

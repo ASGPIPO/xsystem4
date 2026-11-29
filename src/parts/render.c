@@ -85,7 +85,7 @@ static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rec
 
 	struct parts *clipper = alpha_clipper ? parts_try_get(alpha_clipper) : NULL;
 	if (clipper) {
-		struct parts_common *c_common = &clipper->states[clipper->state].common;
+		struct parts_common *c_common = &clipper->sprites[clipper->state].common;
 
 		// Calculate the inverse of the clipper's world matrix.
 		mat4 clip_mw = GLM_MAT4_IDENTITY_INIT;
@@ -144,49 +144,38 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 
 static void parts_render_cg(struct parts *parts, struct parts_common *common)
 {
-	float rot_x = glm_rad(-parts->global.rotation.x);
-	float rot_y = glm_rad(parts->global.rotation.y);
-	if (cosf(rot_x) * cosf(rot_y) <= 0.000001f)
-		return;
-
 	set_draw_filter_blend_func(parts->draw_filter);
 
 	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
 	glm_translate(mw_transform, (vec3) { parts->global.pos.x, parts->global.pos.y, 0 });
-	glm_rotate_x(mw_transform, rot_x, mw_transform);
-	glm_rotate_y(mw_transform, rot_y, mw_transform);
+	// FIXME: need perspective for 3D rotate
+	//glm_rotate_x(mw_transform, parts->rotation.x, mw_transform);
+	//glm_rotate_y(mw_transform, parts->rotation.y, mw_transform);
 	glm_rotate_z(mw_transform, glm_rad(parts->local.rotation.z), mw_transform);
 	glm_scale(mw_transform, (vec3){ parts->global.scale.x, parts->global.scale.y, 1.0 });
 	glm_translate(mw_transform, (vec3){ common->origin_offset.x, common->origin_offset.y, 0 });
 
-	// Mirror the selected surface, keeping its origin and hitbox fixed.
-	vec2 flip_origin = { common->w, common->h };
-	if (common->surface_area.w || common->surface_area.h) {
-		flip_origin[0] = 2.0f * common->surface_area.x + common->surface_area.w;
-		flip_origin[1] = 2.0f * common->surface_area.y + common->surface_area.h;
-	}
-
+	// A scrollbar texture can be larger than the part.
+	float w = parts_is_scrollbar(parts) ? common->texture.w : common->w;
+	float h = parts_is_scrollbar(parts) ? common->texture.h : common->h;
 	switch (parts->sprite_deform) {
 	// Flip horizontally
 	case 1:
-		glm_translate(mw_transform, (vec3){ flip_origin[0], 0.0f, 0.0f });
-		glm_scale(mw_transform, (vec3){ -common->w, common->h, 1.0f });
+		glm_translate(mw_transform, (vec3){ w, 0.0f, 0.0f });
+		glm_scale(mw_transform, (vec3){ -w, h, 1.0f });
 		break;
 	// Flip vertically
 	case 2:
-		glm_translate(mw_transform, (vec3){ 0.0f, flip_origin[1], 0.0f });
-		glm_scale(mw_transform, (vec3){ common->w, -common->h, 1.0f });
+		glm_translate(mw_transform, (vec3){ 0.0f, h, 0.0f });
+		glm_scale(mw_transform, (vec3){ w, -h, 1.0f });
 		break;
 	default:
 		WARNING("Invalid sprite_deform: %d", parts->sprite_deform);
 	// No deform
 	case 0:
-		glm_scale(mw_transform, (vec3){ common->w, common->h, 1.0 });
+		glm_scale(mw_transform, (vec3){ w, h, 1.0 });
 		break;
 	}
-
-	// Parts are drawn on a 2D surface; rotated depth must not clip the quad.
-	mw_transform[0][2] = mw_transform[1][2] = mw_transform[2][2] = mw_transform[3][2] = 0.0f;
 
 	Rectangle r = common->surface_area;
 	if (!r.w && !r.h) {
@@ -463,7 +452,7 @@ static void render_flat_layer(struct parts *parts, struct parts_flat *f,
 
 static void parts_render_flat(struct parts *parts, struct parts_flat *f)
 {
-	if (!f->flat || !f->root_state || f->finished)
+	if (!f->flat || !f->root_state)
 		return;
 
 	struct flat_draw_ctx ctx;
@@ -605,9 +594,7 @@ static void parts_render_flash(struct parts *parts, struct parts_flash *f)
 
 void parts_render(struct parts *parts)
 {
-	if (!parts->global.show)
-		return;
-	if (parts->message_window && !parts_message_window_show)
+	if (!parts_is_visible(parts))
 		return;
 	if (parts->linked_to >= 0) {
 		struct parts *link_parts = parts_get(parts->linked_to);
@@ -616,33 +603,32 @@ void parts_render(struct parts *parts)
 	}
 
 	// render
-	struct parts_state *state = &parts->states[parts->state];
-	switch (state->type) {
-	case PARTS_UNINITIALIZED:
-	case PARTS_RECT_DETECTION:
-	case PARTS_LAYOUT_BOX:
+	struct parts_sprite *sprite = &parts->sprites[parts->state];
+	switch (sprite->type) {
+	case PARTS_SPRITE_NONE:
+	case PARTS_SPRITE_RECT_DETECTION:
 		break;
-	case PARTS_CG:
-	case PARTS_ANIMATION:
-	case PARTS_NUMERAL:
-	case PARTS_HGAUGE:
-	case PARTS_VGAUGE:
-	case PARTS_CONSTRUCTION_PROCESS:
-	case PARTS_MOVIE:
-		if (state->common.texture.handle)
-			parts_render_cg(parts, &state->common);
+	case PARTS_SPRITE_CG:
+	case PARTS_SPRITE_ANIMATION:
+	case PARTS_SPRITE_NUMERAL:
+	case PARTS_SPRITE_HGAUGE:
+	case PARTS_SPRITE_VGAUGE:
+	case PARTS_SPRITE_CONSTRUCTION_PROCESS:
+	case PARTS_SPRITE_MOVIE:
+		if (sprite->common.texture.handle)
+			parts_render_cg(parts, &sprite->common);
 		break;
-	case PARTS_TEXT:
-		parts_render_text(parts, &state->text);
+	case PARTS_SPRITE_TEXT:
+		parts_render_text(parts, &sprite->text);
 		break;
-	case PARTS_FLASH:
-		parts_render_flash(parts, &state->flash);
+	case PARTS_SPRITE_FLASH:
+		parts_render_flash(parts, &sprite->flash);
 		break;
-	case PARTS_FLAT:
-		parts_render_flat(parts, &state->flat);
+	case PARTS_SPRITE_FLAT:
+		parts_render_flat(parts, &sprite->flat);
 		break;
-	case PARTS_3DLAYER:
-		parts_render_3dlayer(parts, &state->layer3d);
+	case PARTS_SPRITE_3DLAYER:
+		parts_render_3dlayer(parts, &sprite->layer3d);
 		break;
 	}
 }
@@ -665,7 +651,7 @@ void parts_engine_render(possibly_unused struct sprite *_)
 	}
 }
 
-void parts_sprite_render(struct sprite *sp)
+void parts_sp_render(struct sprite *sp)
 {
 	parts_render((struct parts*)sp);
 }

@@ -50,6 +50,7 @@ struct config {
 	bool echo;
 	float text_x_scale;
 	bool manual_text_x_scale;
+	bool proportional_text;
 	enum resume_save_format save_format;
 	int msgskip_delay;
 };
@@ -70,13 +71,7 @@ void indent_message(int indent, const char *fmt, ...);
 void log_message(const char *log, const char *fmt, ...);
 
 #define UNIMPLEMENTED(fmt, ...) \
-	do { \
-		static bool unimplemented_warned = false; \
-		if (!unimplemented_warned) { \
-			unimplemented_warned = true; \
-			sys_warning("unimplemented: %s" fmt "\n", __func__, ##__VA_ARGS__); \
-		} \
-	} while (0)
+	sys_warning("unimplemented: %s" fmt "\n", __func__, ##__VA_ARGS__)
 
 bool is_absolute_path(const char *path);
 char *unix_path(const char *path);
